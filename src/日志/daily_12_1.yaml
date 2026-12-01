@@ -92,3 +92,22 @@ X3限位线:
     预算110s/冷却300s。
   - 证据边界：本次键盘实测仅低位~4.9mm小行程; bit16/17原始物理位含义未查证
     手册, 不影响功能位判定。
+
+# ---------- 12-01凌晨补充: 回家流程+二次master孤儿+上限位信号线断路定位 ----------
+凌晨补充:
+  回家流程: reference_from_frame→位置模式下行1106mm(37.5mm/s,末端自动入100rpm
+    减速区)→disable→recover_to_lower_limit补5mm到下限位压合。期间用户lift_keyboard
+    客户端20Hz发0心跳取消过一次recovery('Recovery cancelled by operator halt'锁存)
+    → 教训：恢复/特殊流程前必须停键盘客户端。
+  二次master孤儿: 用户00:07在终端pts/1自起roscore,后被关闭→底盘/lift二次孤儿;
+    00:31重建为nohup脱离终端roscore+chassis+lift。教训：master必须常驻脱离终端,
+    终端内roscore关闭=全栈瘫痪。
+  上限位信号线断路(核心定位):
+    现象: 下行压限位后60FD=0x0003(双限位同真)稳定锁存; 插头加固+晃线读数纹丝不动。
+    磁铁测试: 上限位开关灯随磁铁正常亮灭(开关本体+灯电路好), 驱动器bit1全程无变化。
+    结论: 开关→驱动器信号线断路, 悬空被驱动器上拉读高=伪"上限位触发"。
+    排除: 插头接触面(晃线无效); encoder_reset.py只写2690/读2601不碰IO配置。
+    待查顺序: X3插头针位(对照早上健康插位0x20001)→线缆逐针通断+晃动→驱动器输入口。
+    位置快照: pos=40934~40939压下限位, 与zones.lower=54908偏差-0.48mm在1mm容差内,
+      读数修好后直接reset_fault→confirm_keyboard_coordinates→enable_keyboard即可,
+      无需重标zones。

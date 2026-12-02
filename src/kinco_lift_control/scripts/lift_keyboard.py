@@ -26,6 +26,7 @@ class LiftKeyboard:
         self.sub = rospy.Subscriber(self.ns + '/status', String, self.status_cb, queue_size=1)
         self.enable = rospy.ServiceProxy(self.ns + '/enable_keyboard', SetBool)
         self.confirm = rospy.ServiceProxy(self.ns + '/confirm_keyboard_coordinates', Trigger)
+        self.reanchor = rospy.ServiceProxy(self.ns + '/reference_from_frame', Trigger)
         self.halt = rospy.ServiceProxy(self.ns + '/keyboard_stop', Trigger)
 
     def status_cb(self, msg):
@@ -56,7 +57,7 @@ class LiftKeyboard:
             if (not self.fresh() or not state.get('enabled') or
                     state.get('control_mode') != 3 or state.get('stop_latched')):
                 self.neutral()
-                rospy.logwarn_throttle(2, 'No fresh enabled keyboard session. Confirm coordinates, then press e.')
+                rospy.logwarn_throttle(2, 'No fresh enabled keyboard session. Confirm coordinates (c at lower limit / r mid-air), then press SPACE.')
                 return True
             self.direction = 1 if action == 'up' else -1
             self.last_arrow = time.monotonic()
@@ -68,12 +69,15 @@ class LiftKeyboard:
                 except rospy.ServiceException:
                     rospy.logwarn('Stop service unavailable. Use hardware stop if needed.')
                 return False
-            if action in ('enable', 'confirm'):
+            if action in ('enable', 'confirm', 'resume'):
                 if not self.fresh():
                     rospy.logwarn('No fresh /lift/status; no service request sent.')
                     return True
                 if self.status.get('enabled'):
                     rospy.logwarn('Already enabled. c is only for stationary pre-enable confirmation.')
+                    return True
+                if action == 'resume':
+                    self.resume_midair()
                     return True
                 service = self.enable if action == 'enable' else self.confirm
                 try:
@@ -88,6 +92,18 @@ class LiftKeyboard:
                     rospy.logwarn('Stop service unavailable; backend deadman must stop motion. Use hardware stop if needed.')
         return True
 
+    def resume_midair(self):
+        """悬空快速恢复:核验重锚标定帧+确认坐标,不用回下限位."""
+        try:
+            anchor = self.reanchor()
+            rospy.loginfo('reference_from_frame %s: %s', anchor.success, anchor.message)
+            if not anchor.success and 'already confirmed' not in anchor.message:
+                return
+            result = self.confirm()
+            rospy.loginfo('confirm %s: %s', result.success, result.message)
+        except rospy.ServiceException as exc:
+            rospy.logerr('Resume service failed: %s', exc)
+
     def run(self):
         if os.name != 'posix' or not sys.stdin.isatty():
             raise RuntimeError('Run rosrun lift_keyboard.py in a focused Linux TTY/SSH terminal, not roslaunch.')
@@ -95,8 +111,8 @@ class LiftKeyboard:
         import tty
         fd = sys.stdin.fileno()
         original = termios.tcgetattr(fd)
-        print('c: confirm lower-limit coordinates (no homing) | e: explicitly enable keyboard mode')
-        print('Hold UP/DOWN: lift up/down | SPACE/ESC: stop | q/Ctrl+C: stop and quit')
+        print('c: confirm coordinates at lower limit (no homing) | r: mid-air resume | SPACE: enable keyboard mode')
+        print('Hold UP/DOWN: lift up/down | ESC or any unmapped key: stop | q/Ctrl+C: stop and quit')
         print('Key release uses a 0.25s default timeout, NOT a real key-up event or hardware E-stop.')
         print('OS initial key-repeat delay may cause an initial pause. Reverse only after release and standstill.')
         running = True

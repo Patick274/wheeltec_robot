@@ -1,4 +1,4 @@
 {
     "C_Cpp.errorSquiggles": "Disabled",
-    "cmake.sourceDirectory": "C:/Users/thunderobot/OneDrive/Desktop/项目/轮式升降机/PHM/src/kinco_lift_control"
+    "cmake.sourceDirectory": "/home/phm/wheeltec_robot/src/kinco_lift_control"
 }

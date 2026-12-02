@@ -1,0 +1,41 @@
+<launch>
+  <!-- ============================================================
+    一键总启动: 底盘 + 升降柱CAN节点 + 升降键盘 + 底盘键盘
+
+    用法(二选一):
+      cd ~/wheeltec_robot/src/all_control_command/launch && roslaunch start_all.launch
+      任意终端: start_robot   (alias, 等价于上面一条)
+
+    启动后布局:
+      本终端    = roslaunch日志窗口 (Ctrl+C 关闭全部)
+      xterm窗口 = 合并键盘: 方向键+空格+c控升降, uijklm,.控底盘
+                  (升降: 先按c确认坐标, 再按空格使能, 方向键升降)
+
+    注意:
+    1. 两个键盘节点必须各自独占终端窗口读按键(launch-prefix=xterm -e),
+       不能并入roslaunch本终端, 否则两个节点互相抢stdin.
+    2. 运行前确保 can0 已UP. 若未UP先执行一次:
+         sudo ip link set can0 type can bitrate 500000 restart-ms 0
+         sudo ip link set can0 up
+       (can0未UP时lift节点打不开CAN, required=true会让整个launch立即退出,
+        这是刻意的fail-fast, 看到launch整体退出先查CAN.)
+    3. 不要在上一个roscore还活着时重复启动(节点重名互踢/孤儿master),
+       先关闭旧会话再启动本文件.
+    4. 底盘互锁: wheeltec_robot节点订阅/lift/base_motion_permit,
+       lift节点正常工作后底盘才会响应速度指令(设计如此).
+       验证: rostopic hz /lift/status 应有持续数据.
+    ============================================================ -->
+
+  <!-- 1. 底盘: 串口节点 + twist_mux + TF/URDF + robot_pose_ekf -->
+  <include file="$(find turn_on_wheeltec_robot)/launch/turn_on_wheeltec_robot.launch"/>
+
+  <!-- 2. 升降柱CAN节点: 发布 /lift/status 与底盘互锁许可 /lift/base_motion_permit -->
+  <include file="$(find kinco_lift_control)/launch/lift.launch"/>
+
+  <!-- 3. 合并键盘(升降+底盘同窗口): 键盘必须独占xterm窗口读按键
+       升降: 方向键升降, c确认坐标, 空格使能, ESC停
+       底盘: u i o/j k l/m , .移动, k停, 1/2调速 -> /cmd_vel_teleop进twist_mux -->
+  <node pkg="kinco_lift_control" type="combined_keyboard.py" name="combined_keyboard"
+        launch-prefix="xterm -T 键盘控制 -fa Monospace -fs 12 -e"/>
+
+</launch>

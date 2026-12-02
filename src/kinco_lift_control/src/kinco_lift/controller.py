@@ -295,8 +295,7 @@ class LiftController:
                         self.reference = None
                         self.frame_confirmed = self.keyboard_confirmed = False
                         raise LiftError('Both travel limits active; inspect wiring/IO configuration.')
-                if self.budget.remaining <= 0:
-                    raise LiftError('Motion duty budget exhausted; full stationary cooldown required.')
+                # 2026-12-02起预算仅作状态显示,不再强制锁存(用户决定);驱动器I2t(2601 bit11)仍是热兜底
                 now = time.monotonic()
                 if self.guard_active and now - self.guard_since > 0.5:
                     if self.sdo.guard_time is None or now - self.sdo.guard_time > 0.5:
@@ -405,8 +404,6 @@ class LiftController:
                 raise LiftReject('Stop/fault latch active; inspect cause and explicitly reset.')
             self._check_interlock()
             self.poll()
-            if self.budget.remaining <= 0:
-                raise LiftReject('Motion duty budget exhausted; full stationary cooldown required.')
             self.took_control = True
             self._enable_drive(3 if keyboard else 1)
             self.armed = True
@@ -488,8 +485,6 @@ class LiftController:
                 raise LiftReject('Recovery speed must be within 1..100 rpm.')
             self._check_interlock()
             self.poll()
-            if self.budget.remaining <= 0:
-                raise LiftReject('Motion duty budget exhausted; full stationary cooldown required.')
             lower, upper = self._limits()
             if lower:
                 raise LiftReject('Lower limit already active; call reference_here directly.')
@@ -564,8 +559,6 @@ class LiftController:
                 raise LiftReject('Upper escape requires commissioned raw zones.')
             self._check_escape_interlock()
             self.poll()
-            if self.budget.remaining <= 0:
-                raise LiftReject('Motion duty budget exhausted; full stationary cooldown required.')
             lower, upper = self._limits()
             if lower or not upper:
                 raise LiftReject('Upper escape requires ONLY the upper limit active.')
@@ -746,7 +739,7 @@ class LiftController:
                 raise LiftReject('Requested speed exceeds max_motor_rpm.')
             rpm = self._profile_rpm(rpm, delta_mm)
             effective_speed = rpm * self.cfg.mm_rev / 60
-            if abs(delta_mm) / effective_speed + 2 > min(self.cfg.timeout, self.budget.remaining):
+            if abs(delta_mm) / effective_speed + 2 > self.cfg.timeout:
                 raise LiftReject('Move exceeds timeout; use smaller steps or verify timeout.')
             # 绝对定位握手:先2F清激活位并等bit12清零,再写速度/目标,
             # 最后3F产生bit4上升沿,等bit12确认接收.此回执不是到位信号.
@@ -786,9 +779,10 @@ class LiftController:
             self.move(extension_mm, self.cfg.max_rpm * self.cfg.mm_rev / 60)
 
     def confirm_keyboard_coordinates(self):
-        """人工确认本会话计数框架:必须静止在真实下限位且读数匹配.
+        """人工确认本会话计数框架:下限位物理对零,或悬空核验已重锚的标定帧.
 
         不清零,不回原,不写2010/607D,也不把固定计数当作掉电有效参考.
+        悬空路径(2026-12-02):只恢复键盘会话,回家后仍需在下限位重新物理对零.
         """
         with self.lock:
             if not self.cfg.zones:
@@ -797,8 +791,33 @@ class LiftController:
                 raise LiftReject('Confirm coordinates before enabling, while stationary and unlatched.')
             self._check_interlock()
             self.poll()
-            self._record_checked_reference()
+            lower, upper = self._limits()
+            if lower and not upper:
+                self._record_checked_reference()
+            else:
+                self._confirm_midair(upper)
             self.keyboard_confirmed = True
+
+    def _confirm_midair(self, upper):
+        """悬空恢复键盘会话:信任本会话reference_from_frame重锚的标定帧.
+
+        比下限位确认弱的核验只能用于恢复,不能用于建立:帧必须本会话已重锚
+        (重锚时已做过精度/行程/静止/联锁核验),驱动器未重启由poll的boot_count监督.
+        """
+        if upper:
+            raise LiftReject('Upper limit active; manual inspection required before resuming.')
+        if not self.frame_confirmed:
+            raise LiftReject('Mid-air confirm needs reference_from_frame first, or seat on the lower limit.')
+        if abs(self.velocity) > self.cfg.velocity_raw(1):
+            raise LiftReject('Axis must be stationary before confirming coordinates.')
+        if self.sdo.read(0x6410, sub=3) != self.cfg.counts:
+            raise LiftError('Drive feedback precision differs from configured counts per revolution.')
+        tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
+        if not (self.cfg.zones.lower + tolerance <= self.position
+                <= self.cfg.zones.upper - tolerance):
+            raise LiftReject('Position outside commissioned raw frame; cannot resume mid-air.')
+        self.last_error = ('Mid-air keyboard session resumed on commissioned frame; '
+                           're-confirm physically at the lower limit when back.')
 
     def operator_halt(self):
         """跨模式普通停车;位置模式用bit8暂停,不取消使能,也不恢复旧任务."""

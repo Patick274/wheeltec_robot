@@ -11,6 +11,28 @@
 #   (roslaunch 直接跟文件名即可,无需写包名)
 
 # ---------- launch/ 下各文件用途与常用参数 ----------
+# start_all.launch               ★★ 底盘+升降柱 一键总启动(验收日常用这个)
+#     一个命令拉起全部: 底盘turn_on + 升降柱lift节点
+#     + 弹1个xterm合并键盘窗口(升降+底盘同界面, 键盘必须独占窗口读按键):
+#         升降: 方向键升降 | c确认坐标 -> 空格使能(必须先c后空格!) | ESC停
+#         底盘: u i o/j k l/m , .移动 | k停 | 1/2调速 | 未映射键=双停
+#     用法: roslaunch start_all.launch  或任意终端 start_robot (alias)
+#     前提: can0已UP; 无旧roscore在跑(防节点重名互踢/孤儿master)
+#     特点: lift节点required=true, CAN打不开时整个launch立即退出(fail-fast),
+#           此时先执行: sudo ip link set can0 type can bitrate 500000 restart-ms 0
+#                      sudo ip link set can0 up
+#     验证: rostopic hz /lift/status 有持续数据 = 一切正常
+#     旧分体键盘仍可用: rosrun kinco_lift_control lift_keyboard.py
+#                    + roslaunch wheeltec_robot_rc keyboard_teleop.launch
+# quick_home.launch              ★ 快速复位: 悬空卡死一条命令收回下限位(12-02事故后新增)
+#     场景: 柱子悬空且键盘无法使能(坐标确认丢失/会话重启死锁), 或任何
+#           需要无条件收回下限位的场合. 直连CAN, 不经过lift节点.
+#     用法: 先Ctrl+C关掉start_all(/lift必须在停, 否则抢SDO), 再
+#           roslaunch quick_home.launch  (完成后自动退出)
+#     过程: 1000rpm巡航(与键盘上升同速) -> 约100mm减速区 ->
+#           100rpm压到下限位开关即停. 调速: cruise_rpm:=600 approach_rpm:=80
+#     保护: 50ms轮询双限位/卡死5s停/超时停/异常清零速度
+#     完成后: 启动start_all, 键盘 c -> 空格 恢复
 # turn_on_wheeltec_robot.launch  ★ 底盘总启动(最先开)
 #     底盘串口节点 + twist_mux 速度仲裁 + TF/URDF + robot_pose_ekf
 #     参数: navigation:=true 时同时开导航; local_planner:=teb/dwa(默认 teb)
@@ -25,6 +47,42 @@
 # rrt_slam.launch                rrt 自主探索建图(建图+导航同时开)
 # keyboard_teleop.launch         键盘控制(指令走 twist_mux 高优先级端)
 # joy_control.launch             手柄控制(同上,松手 0.5s 后导航自动接管)
+
+# ---------- 键盘控制方式(start_all.launch 弹出的合并xterm窗口) ----------
+# 窗口顶部常驻同一张键位表. 焦点必须在xterm窗口内按键才有效.
+#
+# [升降柱]
+#   按住 上/下方向键  = 升 / 降 (松开0.25s自动停, 不是真实抬键事件)
+#   c   = 确认坐标(需停稳压在下限位上) -> 空格 = 使能
+#         ★顺序不能反! 只按空格会被拒:
+#         "Keyboard needs enabled configuration and session coordinate confirmation"
+#   r   = 悬空快速恢复(12-02新增): 柱子悬在空中且会话重启丢确认时用,
+#         自动 reference_from_frame核验重锚 + 确认坐标, 然后按空格使能,
+#         全程不用回下限位. 前提: 静止/行程中段/编码器帧完好.
+#         方便起见, 回家后可找机会在下限位按c做一次物理对零.
+#   ESC = 升降停止
+#   使能被拒/无反应时, 看roslaunch终端和 /lift/status 里
+#   keyboard_confirmed / enabled / control_mode(=3才行) / stop_latched 字段
+#
+# [底盘]
+#       u    i    o        i/, = 前进 / 后退
+#       j    k    l        j/l = 左转 / 右转    u/o/m/. = 斜向
+#       m    ,    .        k   = 底盘立即停
+#   1 / 2 = 底盘速度 ±10% (初始 0.15 m/s, 0.25 rad/s, 与原turtlebot一致)
+#   底盘指令发 /cmd_vel_teleop -> twist_mux高优先级端, 不绕过仲裁
+#   底盘动的前提: 升降侧互锁许可 /lift/base_motion_permit (lift节点自动发)
+#
+# [通用]
+#   任意未映射键 = 底盘+升降 双停
+#   q / Ctrl+C  = 双停并退出键盘节点
+#   e 键已废弃(旧使能键), 按了=停止, 误按安全
+#
+# ---------- 旧分体键盘(备选,键位略有不同) ----------
+# 升降 rosrun kinco_lift_control lift_keyboard.py:
+#     方向键/c/空格/ESC/q 与合并窗口一致
+# 底盘 roslaunch wheeltec_robot_rc keyboard_teleop.launch:
+#     u i o/j k l/m , . 移动; 空格或k 停; q/z整体调速; w/x线速度调速;
+#     e/c角速度调速(注意:此处e/c是调速不是升降键); b切全向模式
 
 # ---------- 常用组合 ----------
 # 手动建图:   roslaunch mapping.launch
@@ -48,10 +106,16 @@
 #             navigation.launch local_planner:=dwa
 
 # ---------- 重要维护提醒 ----------
-# 本目录是[拷贝件],原件在:
+# 本目录多数是[拷贝件],原件在:
 #   turn_on_wheeltec_robot/launch/  (前5个)
 #   wheeltec_robot_rc/launch/       (keyboard_teleop.launch)
 #   wheeltec_joy_control/launch/    (joy_control.launch)
 # 修改 launch 请改原件,再重新拷贝到本目录覆盖,否则两处会不同步.
+# 例外(本目录原生,直接改,无拷贝同步问题):
+#   start_all.launch                (一键总启动)
+#   quick_home.launch               (快速复位)
+#   合并键盘脚本原件: kinco_lift_control/scripts/combined_keyboard.py
+#   快速复位脚本原件: kinco_lift_control/scripts/quick_home.py
+#   按键解析原件:     kinco_lift_control/src/kinco_lift/teleop.py
 # 2026-09-03 拷贝时已包含: local_planner 三级透传,cartographer 组建图,
 # navigation.launch 的 default→value 修复.

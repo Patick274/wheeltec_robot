@@ -1,0 +1,121 @@
+# ============================================================
+# 工作日志 daily_12_2 (2026-12-02 凌晨 01:00-04:00)
+# 主题: 升降悬空死锁与收回 → 一键总启动start_all → 合并键盘 → 空格使能
+#       → 快速复位quick_home → 删除运动预算强制 → 位置模式速度异常待查
+# ============================================================
+
+date: 2026-12-02
+robot: wheeltec senior + Kinco FD125 升降柱 (SMK60S-0040 电机, 4190mm 行程, 24V 供电)
+scope: 底盘/升降无反应诊断; 悬空2.15m收回; 一键启动与合并键盘改造; 预算保护调整
+
+# ---------- 事件经过(按时间) ----------
+事件经过:
+  1. 01:07-01:11 用户报"底盘和升降都没反应". 诊断: 该会话只起了turn_on+两个键盘,
+     lift节点(kinco_lift_control lift.launch)从未启动 → 升降键盘等不到/lift/status
+     拒发指令, 底盘互锁等不到/lift/base_motion_permit被LiftMotionGate锁死.
+     与11-30"底盘无反应=升降互锁无许可"同机理, 但本次纯软件没启动, 非硬件.
+  2. 应用户要求做一键启动: start_robot.sh(脚本版) → 改为 start_all.launch
+     (纯launch语法, launch-prefix=xterm弹键盘窗口), 并注册alias start_robot.
+  3. 键位改动: 电机使能键 e → 空格(用户要求); e落默认stop(误按安全);
+     ArrowParser加extra_keys扩展机制(安全键不可被覆盖). 测试41/41 PASS.
+  4. 合并键盘: 新增 combined_keyboard.py, 升降+底盘同xterm窗口
+     (方向键/空格/c控升降, u i o/j k l/m , .控底盘, k底盘停, 1/2调速,
+     未映射键双停). start_all改为弹1个窗口.
+  5. ~01:55-02:10 用户重启start_all后按 c+空格 使能成功, 键盘把柱子
+     从下限位(41140 counts)升到~2.15m(62.68M counts); 随后在空中
+     Ctrl+C了整个launch(用户确认) → keyboard_confirmed丢失 → 死锁;
+     ~02:08再次重启start_all(新节点: 预算满110s/确认=false) →
+     键盘无法使能, 用户报"收不回来了".
+     注: 01:43会话(d43cff7e)的8次使能拒绝是只按空格未按c的早期尝试.
+  6. 悬空死锁: keyboard_confirmed是节点内存, 重启即丢; 而confirm只能在
+     物理下限位压合时按c(_record_checked_reference要求真下限位) →
+     悬空永远无法确认 → 无法使能 → 收不回来. 防坐标漂移的刻意设计.
+  7. 恢复尝试(路径A): reference_from_frame(重锚PASS) → enable →
+     move 15mm@30mm/s → 实际速度仅~100-170rpm(≈3.7-6.4mm/s) →
+     2m行程需>500s, 110s运动预算在48.03M counts处耗尽锁存.
+     注意: 12-01凌晨同路径(reference_from_frame→位置模式)实测37.5mm/s正常,
+     速度异常是今晚新出现的现象, 根因待查(见遗留问题).
+  8. ~02:14 用户再次手动Ctrl+C整个launch(用户确认) → 会话死亡,
+     move下行中断在60.17M counts(驱动器撤使能停住).
+     重启后底盘/odom缺失: ttyUSB1在02:29重新枚举(USB掉线重连),
+     重启底盘launch后恢复.
+  9. 直连收回: 仿nudge_up.py写/tmp/nudge_down.py (rosnode kill /lift后
+     直连CAN速度模式, 150rpm巡航+最后400mm降100rpm, 50ms轮询双限位),
+     329s从48.03M counts安全压到下限位(触发36550, 停稳36699), 干净撤使能.
+  10. 弹簧回弹把柱子顶离开关5.24mm; 重启start_all后用户按 c+空格
+      确认使能成功, ↓坐回, 系统恢复运行.
+  11. 收尾: 用户要求停start_all时柱子悬在71.1mm → 决策"先收到底再停".
+      用户先自行跑了一次quick_home, 被SDO冲突保护正确拒绝(/lift在跑)
+      → 停start_all → quick_home 19s从68.8mm收到下限位(触发36305,
+      停稳36475) → 全系统停净(无孤儿无残留master).
+  12. 次日开工前用户空跑quick_home验证: 报"already on lower switch"
+      幂等退出, 行为正确. 柱子在开关上, 直接start_all即可.
+
+# ---------- 根因分析 ----------
+根因:
+  直接原因: 会话重启丢keyboard_confirmed + 确认只能在下限位 = 悬空死锁(设计如此).
+  触发点(用户确认): 键盘升到2.15m后在空中Ctrl+C整个start_all launch.
+  加重因素: move位置模式速度异常(指令30mm/s实测~100-170rpm)把2m行程
+    拖到超出110s预算 → 中途锁存. 预算锁存是症状, 不是根因.
+  教训核心: 柱子在空中时Ctrl+C整个launch = 丢确认死锁;
+    要停就先收到底, 停了就用quick_home收回.
+
+# ---------- 今日改动清单 ----------
+改动:
+  一键启动:
+    - all_control_command/launch/start_all.launch: 底盘+lift+合并键盘xterm一条命令;
+      alias start_robot指向它; explain.yaml登记★★.
+  快速复位:
+    - kinco_lift_control/scripts/quick_home.py (直连CAN, 1000rpm巡航+100rpm末段,
+      50ms轮询双限位, 卡死5s/超时/反向保护, finally清零速度; /lift存活时拒绝启动)
+      + all_control_command/launch/quick_home.launch (一键, 完成后自动退出).
+      实测: 5mm末段2s落地PASS; /lift冲突保护实测PASS. 1000rpm巡航段未实测.
+  合并键盘:
+    - kinco_lift_control/scripts/combined_keyboard.py: 升降+底盘单窗口.
+    - teleop.py ArrowParser: extra_keys扩展(底盘键), 安全键(空格/c/q)恒优先.
+  键位:
+    - 空格=使能(原e废弃, 落到默认stop); c确认; ESC停; q退出.
+  预算保护删除(用户决定):
+    - controller.py删除4处'Motion duty budget exhausted'强制点
+      (poll锁存/enable拒绝/recover拒绝/escape拒绝) + move超时改用纯cfg.timeout.
+    - 预算计数保留作状态显示(status仍有motion_budget_remaining_s);
+      热兜底=驱动器I2t(2601 bit11/0x2350).
+    - 4个测试改写为新语义; 全量209跑仅1个既有失败(见遗留).
+  文档:
+    - explain.yaml: 完整键位表/使能顺序c→空格/quick_home条目/维护提醒
+      (start_all与quick_home为本目录原生, 脚本原件在kinco包).
+
+# ---------- 遗留问题(待查/待办) ----------
+遗留问题:
+  - move速度异常(重点): 12-01同路径37.5mm/s正常 → 今晚~100-170rpm.
+    排查序: ①下次慢速复现时读回0x6081/0x6083/0x6084与配置核对
+    ②查_profile_rpm/position_halted代码路径(0x012F vs 0x002F).
+    (升柱途径已确认为键盘, 驱动器轮廓参数被第三方改动可能性降低,
+    但仍需解释为何两次会话表现不同)
+  - ttyUSB1 02:29重新枚举: 检查USB线/Hub接触.
+  - 预算删除后: 长时验收运行留意电机温度, 热保护现仅靠驱动器I2t.
+  - 既有失败测试: test_configuration断言motion_enabled=False vs 现yaml=True
+    (12-01开验收窗口的配置漂移, 非本次改动引入).
+  - quick_home已实测3次(5mm/71mm落地+空跑幂等), 均落在100rpm末段;
+    1000rpm巡航段仍未实机验证.
+
+# ---------- 当日追加: 悬空快速恢复(r键) ----------
+当日追加:
+  需求(用户): 悬空掉线后必须先回下限位再重启, 4m柱往返效率太低.
+  方案: confirm_keyboard_coordinates 增加悬空分支 —— 下限位压合走原物理对零;
+    行程中段则要求 本会话已reference_from_frame重锚(帧完好核验过的前提)
+    + 静止 + 非上限位 + 精度匹配, 通过则恢复键盘会话, 回家后仍建议物理对零.
+  键盘: 新增 r 键(resume, 两个键盘脚本都有) = 一键完成重锚+确认, 然后空格使能.
+  测试: 新增3用例(未重锚拒绝/重锚后恢复使能/上限位拒绝) + 解析器r键;
+    全量211跑, 仅剩12-01既有配置漂移1项.
+
+# ---------- 操作教训(并入长期记忆) ----------
+教训:
+  - 悬空时重启ROS会话=丢keyboard_confirmed=死锁. 恢复分两种:
+    想继续工作 → 键盘 r 键(悬空快速恢复, 原地几秒, 不用回下限位);
+    想收到底 → quick_home一条命令(先停start_all/lift防抢SDO).
+  - 使能顺序不可反: 先c(停稳在下限位)后空格; 悬空则先r后空格;
+    被拒看status的keyboard_confirmed/enabled/control_mode(=3)/stop_latched.
+  - 恢复/特殊流程(直连工具/quick_home)前必须停键盘客户端与lift节点(防抢SDO);
+    quick_home的/lift存活拒绝启动保护已实测生效(收尾时用户亲测).
+  - kill带master的launch=全栈瘫痪(12-01二次孤儿教训再次应验).

@@ -73,8 +73,14 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(p.feed(b'A'), ['up'])
 
     def test_other_keys_stop_and_explicit_controls(self):
-        self.assertEqual(ArrowParser().feed(b'ce q'), ['confirm', 'enable', 'stop', 'quit'])
+        # 空格=使能, r=悬空恢复; 旧使能键e已取消映射, 落到默认stop(误按安全)
+        self.assertEqual(ArrowParser().feed(b'cerq'), ['confirm', 'stop', 'resume', 'quit'])
         self.assertEqual(ArrowParser().feed(b'\x1b[C'), ['stop'])
+
+    def test_extra_keys_merge_but_safety_keys_win(self):
+        # 合并键盘底盘扩展键正常透传; extra覆盖不了空格/c/q等安全键
+        p = ArrowParser(extra_keys={b'i': ('move', 1, 0), b' ': ('move', 0, 0)})
+        self.assertEqual(p.feed(b'i c'), [('move', 1, 0), 'enable', 'confirm'])
 
     def test_lone_escape_stops(self):
         p = ArrowParser()
@@ -148,6 +154,28 @@ class KeyboardControllerTests(unittest.TestCase):
             self.axis.confirm_keyboard_coordinates()
         self.bus.lower_counts = self.bus.position = 0
         with self.assertRaisesRegex(LiftError, 'raw frame'):
+            self.axis.confirm_keyboard_coordinates()
+
+    def test_midair_confirm_requires_reanchored_frame_then_resumes(self):
+        # 悬空恢复(2026-12-02): 未重锚标定帧时拒绝, 重锚后确认并使能键盘
+        self.axis.cfg.travel = 4190.0
+        self.bus.position = 50000000
+        self.axis.poll()
+        with self.assertRaisesRegex(LiftError, 'reference_from_frame'):
+            self.axis.confirm_keyboard_coordinates()
+        self.axis.reference_from_frame()
+        self.axis.confirm_keyboard_coordinates()
+        self.assertTrue(self.axis.keyboard_confirmed)
+        self.axis.enable(keyboard=True)
+        self.assertTrue(self.axis.armed)
+
+    def test_midair_confirm_rejects_upper_limit(self):
+        self.axis.cfg.travel = 4190.0
+        self.bus.position = 50000000
+        self.axis.poll()
+        self.axis.reference_from_frame()
+        self.place(122303105)  # 上限位触发位置(=zones.upper)
+        with self.assertRaisesRegex(LiftError, 'Upper limit'):
             self.axis.confirm_keyboard_coordinates()
 
     def test_keyboard_enable_clears_stale_signed_target_and_never_moves(self):
@@ -324,16 +352,12 @@ class KeyboardControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(LiftError, 'fault'):
             self.axis.poll()
 
-    def test_budget_exhaustion_denies_motion_and_survives_reset(self):
+    def test_budget_exhaustion_no_longer_blocks_motion(self):
+        # 2026-12-02起预算仅作状态显示(用户决定删除强制);耗尽不锁存不拒绝
         self.start()
         self.axis.budget.used = self.axis.budget.limit
-        with self.assertRaisesRegex(LiftError, 'budget'):
-            self.axis.poll()
-        self.axis.fail('budget exhausted')
         self.axis.poll()
-        self.axis.reset()
         self.assertEqual(self.axis.budget.remaining, 0)
-        self.assertFalse(self.axis.keyboard_confirmed)
 
     def test_parking_interlock_and_link_loss_invalidate_keyboard_session(self):
         self.start()

@@ -214,15 +214,14 @@ class ControllerP1Tests(unittest.TestCase):
         self.assertFalse(self.bus.enabled)
         self.assertEqual(self.bus.od[(0x60FF, 0)][2], 0)
 
-    def test_recovery_requires_motion_budget(self):
-        """工作制预算耗尽时拒绝恢复;预算在恢复期间也持续累计."""
+    def test_recovery_not_blocked_by_motion_budget(self):
+        """2026-12-02起预算不再强制(用户决定);耗尽时恢复仍可启动,热兜底靠驱动器I2t."""
         inset_counts = round(5 * 65536 / 2.25)
         self.bus.position = 147599 + inset_counts
         self.axis.poll()
         self.axis.budget.used = self.axis.budget.limit
-        with self.assertRaisesRegex(LiftError, 'budget'):
-            self.axis.recover_to_lower_limit()
-        self.assertFalse(self.axis.recovering)
+        self.axis.recover_to_lower_limit()
+        self.assertTrue(self.axis.recovering)
 
     def test_recovery_timeout_is_fault_latched_not_silent(self):
         """恢复超时按故障锁存处理,撤销任务;不是静默返回."""

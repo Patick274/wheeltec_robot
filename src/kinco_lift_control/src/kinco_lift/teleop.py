@@ -79,9 +79,18 @@ class MotionBudget:
 
 
 class ArrowParser:
-    """解析CSI/SS3方向键及分包;终端不能提供真实key-up,须配合超时."""
-    def __init__(self):
+    """解析CSI/SS3方向键及分包;终端不能提供真实key-up,须配合超时.
+
+    extra_keys可扩展按键(如底盘移动键),但空格/c/q/Ctrl+C等安全键恒为
+    原语义,extra_keys与之冲突时以安全键为准.
+    """
+    BASE_KEYS = {b' ': 'enable', b'c': 'confirm', b'r': 'resume',
+                 b'q': 'quit', b'\x03': 'quit'}
+
+    def __init__(self, extra_keys=None):
         self.pending = b''
+        self.keys = dict(extra_keys or {})
+        self.keys.update(self.BASE_KEYS)
 
     def feed(self, data):
         self.pending += data
@@ -100,8 +109,8 @@ class ArrowParser:
                     self.pending = b''
             else:
                 key, self.pending = self.pending[:1], self.pending[1:]
-                actions.append({b'e': 'enable', b'c': 'confirm', b'q': 'quit',
-                                b'\x03': 'quit', b' ': 'stop'}.get(key, 'stop'))
+                # 空格=使能(用户要求从e改为空格); e未映射落到默认stop, 旧习惯误按安全
+                actions.append(self.keys.get(key, 'stop'))
         return actions
 
     def expire_escape(self):

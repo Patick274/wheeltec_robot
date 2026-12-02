@@ -1,0 +1,28 @@
+<launch>
+  <!-- ============================================================
+    快速复位: 悬空卡死时一条命令把柱子收回下限位 (2026-12-02事故后新增)
+
+    用法: cd ~/wheeltec_robot/src/all_control_command/launch
+          roslaunch quick_home.launch
+    场景: 柱子悬在空中且键盘无法使能(坐标确认丢失/会话重启后的死锁),
+          或任何需要无条件收回下限位的场合.
+    前提: /lift节点没在跑! start_all在跑就先Ctrl+C, 否则双主站抢SDO.
+    过程: 直连CAN速度模式, 1000rpm巡航(与键盘上升同速) ->
+          减速区(约100mm, 读lift.yaml的keyboard_down_slow_counts) ->
+          100rpm压到下限位开关, 触发即零速撤使能, 完成后自动退出.
+    保护: 50ms轮询位置+双限位, 卡死5s停, 总超时停, 反向(上限位)即停,
+          异常/Ctrl+C都会清零速度.
+    完成后: 启动 start_all, 键盘窗口 c -> 空格 恢复正常控制.
+    调速: roslaunch quick_home.launch cruise_rpm:=600 approach_rpm:=80
+    ============================================================ -->
+  <arg name="can_interface" default="can0"/>
+  <arg name="cruise_rpm" default="1000"/>
+  <arg name="approach_rpm" default="100"/>
+  <node pkg="kinco_lift_control" type="quick_home.py" name="quick_home"
+        output="screen" required="true">
+    <rosparam command="load" file="$(find kinco_lift_control)/config/lift.yaml"/>
+    <param name="can_interface" value="$(arg can_interface)"/>
+    <param name="cruise_rpm" value="$(arg cruise_rpm)"/>
+    <param name="approach_rpm" value="$(arg approach_rpm)"/>
+  </node>
+</launch>

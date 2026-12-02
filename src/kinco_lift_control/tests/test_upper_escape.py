@@ -89,15 +89,11 @@ class UpperEscapeTests(unittest.TestCase):
                     self.axis.escape_upper_limit()
             self.assertFalse(self.bus.enabled)
 
-    def test_permissions_budget_and_invalid_arguments_never_enable(self):
+    def test_permissions_and_invalid_arguments_never_enable(self):
         self.cfg.motion_enabled = False
         with self.assertRaises(LiftReject):
             self.axis.escape_upper_limit()
         self.cfg.motion_enabled = True
-        self.axis.budget.used = self.axis.budget.limit
-        with self.assertRaises(LiftReject):
-            self.axis.escape_upper_limit()
-        self.axis.budget.used = 0
         for args in ((float('nan'), 10), (50, float('inf')), (101, 10), (50, 11), (0, 1)):
             with self.assertRaises(LiftReject):
                 self.axis.escape_upper_limit(*args)
@@ -175,16 +171,12 @@ class UpperEscapeTests(unittest.TestCase):
         with self.assertRaisesRegex(LiftError, 'jump'):
             self.axis.poll()
 
-    def test_chassis_loss_budget_exhaustion_and_guard_timeout(self):
+    def test_chassis_loss_and_guard_timeout(self):
         self.axis.escape_upper_limit()
         self.parking = 'Chassis odometry missing/stale'
         with self.assertRaisesRegex(LiftError, 'stale'):
             self.axis.poll()
         self.parking = ''
-        self.axis.budget.used = self.axis.budget.limit
-        with self.assertRaisesRegex(LiftError, 'budget'):
-            self.axis.poll()
-        self.axis.budget.used = 0
         self.axis.guard_since = time.monotonic() - 1
         self.axis.sdo.guard_time = None
         # 后台guard线程每100ms按last_io门控刷新guard_time;把last_io置陈旧,

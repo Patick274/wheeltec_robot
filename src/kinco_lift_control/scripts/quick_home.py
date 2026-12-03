@@ -2,10 +2,12 @@
 """快速复位: 悬空卡死时直连CAN把柱子收回下限位(仿nudge_up.py, 2026-12-02事故后固化为工具).
 
 用法: roslaunch quick_home.launch  (launch内只含本节点, 不含lift节点)
-前提: /lift节点没在跑(start_all在跑就先Ctrl+C), 否则双主站抢SDO.
+优先级最高(安全保护): /lift在跑会自动rosnode kill接管CAN, 无需人工先停start_all;
+      start_all因/lift是required节点级联关停属预期, 完成后重新启动即可.
 过程: 巡航1000rpm(与键盘上升同速)到减速区(默认100mm, 读keyboard_down_slow_counts),
       末段100rpm压到下限位开关, 触发即零速+撤使能, 自动退出.
       50ms轮询位置与双限位; 带卡死/超时/反向保护; 异常/Ctrl+C都在finally里清零速度.
+      结束打印结论横幅: 绿色✓=已回位, 红色✗=未回位(原因+处置).
 完成后: 启动start_all, 键盘窗口 c -> 空格 恢复正常.
 """
 import os
@@ -21,6 +23,40 @@ from kinco_lift.canopen import SocketCan, SdoClient
 
 RAW_PER_RPM = 17895.69  # 0x60FF原始值/rpm, 与nudge_up的RPM100_RAW=1789569一致(12-02实测验证)
 ACCEL_RAW = 107374      # acceleration_raw(100), 与nudge_up一致
+
+
+def banner(ok, title, detail=''):
+    """结论横幅: 绿色✓=已回位, 红色✗=未回位; 压过roslaunch的required退出话术."""
+    color, mark = ('\033[1;32m', '✓') if ok else ('\033[1;31m', '✗')
+    edge = '=' * 52
+    print('\n' + color + edge + '\n  %s  %s\n' % (mark, title)
+          + ('  ' + detail + '\n' if detail else '')
+          + edge + '\033[0m\n', flush=True)
+
+
+def preempt_lift():
+    """最高优先级: /lift在跑就接管CAN, 不再要求人工先停start_all.
+
+    rosnode kill走SIGTERM -> lift节点正常清理(停机+释放CAN);
+    start_all因/lift是required节点级联关停, 属预期, 完成后重新启动即可.
+    """
+    if '/lift' not in (rosnode.get_node_names() or []):
+        return True
+    print('preempt: /lift正在运行, 本工具优先级最高, 接管CAN(rosnode kill /lift)...', flush=True)
+    print('         start_all会因/lift是required节点而级联关停, 属预期; 完成后重新启动即可.', flush=True)
+    try:
+        rosnode.kill_nodes(['/lift'])
+    except Exception as exc:
+        print('preempt: kill请求异常 %s' % exc, flush=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if '/lift' not in (rosnode.get_node_names() or []):
+            time.sleep(0.5)  # 等关机清理与CAN socket释放
+            return True
+        time.sleep(0.2)
+    banner(False, '收回中止: /lift未能在10s内停止',
+           '手动Ctrl+C start_all后重试; 紧急情况直接使用硬件急停.')
+    return False
 
 
 def wait_word(sdo, pred, label, timeout=3.0):
@@ -50,8 +86,7 @@ def main():
     if not lower_ref < slow_ref or (slow_ref - lower_ref) / counts_mm < 20:
         rospy.logfatal('slow zone too small; check keyboard_*_counts params')
         return 1
-    if '/lift' in (rosnode.get_node_names() or []):
-        rospy.logfatal('/lift node is running; Ctrl+C start_all first to avoid SDO conflict.')
+    if not preempt_lift():
         return 1
 
     transport = SocketCan(can_if)
@@ -65,13 +100,14 @@ def main():
         inp = sdo.read(0x60FD)
         print('init: pos=%d inputs=0x%X (%.1fmm above lower ref)' % (pos, inp, (pos - lower_ref) / counts_mm), flush=True)
         if inp & 1:
-            print('already on lower switch; nothing to do.', flush=True)
+            banner(True, '升降柱已回归原位', '已压在下限位开关上(pos=%d), 无需动作.' % pos)
             return 0
         if inp & 2:
-            print('ABORT: upper switch active, inspect wiring!', flush=True)
+            banner(False, '收回中止: 上限位开关生效', '上下限位信号异常, 检查限位接线后再试.')
             return 1
         if pos <= lower_ref:
-            print('ABORT: position at/below lower ref but switch not active; check wiring/sensor.', flush=True)
+            banner(False, '收回中止: 位置在下限位参考之下但开关未触发',
+                   '检查下限位开关与信号接线, 确认后重试.')
             return 1
         sdo.write(0x6040, 0x0006, size=2)
         wait_word(sdo, lambda w: w & 0x6F == 0x21, 'ready')
@@ -122,7 +158,14 @@ def main():
         sdo.write(0x6040, 0x0006, size=2)
         wait_word(sdo, lambda w: w & 0x6F == 0x21, 'ready-2')
         print('disabled cleanly.', flush=True)
-        return 0 if triggered is not None else 1
+        if triggered is not None:
+            banner(True, '升降柱已回归原位',
+                   '下限位触发于%d, 停稳%d, 用时%.0fs; 下一步: 启动start_all, 按c再按空格使能.'
+                   % (triggered, settle, time.monotonic() - t0))
+            return 0
+        banner(False, '收回未完成',
+               '速度已清零并撤使能; 原因见上方SAFETY/ABORT/STALL行, 排查后可重试.')
+        return 1
     finally:
         try:
             sdo.write(0x60FF, 0, size=4, signed=True)
@@ -135,4 +178,9 @@ if __name__ == '__main__':
     try:
         sys.exit(main())
     except KeyboardInterrupt:
+        banner(False, '已中断(Ctrl+C)', '速度已清零; 柱子停在当前位置, 请现场确认后再处置.')
         sys.exit(130)
+    except Exception as exc:
+        banner(False, '通信/驱动器异常', '%s: %s; 检查CAN连接与驱动器状态后重试.'
+               % (type(exc).__name__, exc))
+        sys.exit(1)

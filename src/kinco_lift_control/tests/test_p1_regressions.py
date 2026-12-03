@@ -398,6 +398,9 @@ class NodeP1Tests(unittest.TestCase):
         self.node.keyboard_cb(wiring.Message(0))
         self.node.keyboard_cb(wiring.Message(1))
         self.node.axis.velocity = self.node.cfg.velocity_raw(1000)
+        command = types.SimpleNamespace(linear=types.SimpleNamespace(x=0.2, y=0),
+                                        angular=types.SimpleNamespace(z=0))
+        self.node.cmd_cb(command)  # 2026-12-02起速度帽只跟/cmd_vel命令,门控请求不再压速.
         self.node.base_request_cb(wiring.Message(123))
         self.assertEqual(self.node.axis.command_rpm, 100)
         self.assertEqual(self.node.base_permit_id(self.node.axis.status()), 0)
@@ -408,22 +411,30 @@ class NodeP1Tests(unittest.TestCase):
         self.assertFalse(self.node.base_permission(self.node.axis.status()))
         self.assertEqual(self.node.current_speed_cap(), 100)
 
-    def test_false_manual_request_cannot_release_auto_cap(self):
+    def test_gate_request_alone_no_longer_caps(self):
         self.stationary()
         self.node.base_request_cb(wiring.Message(123))
-        self.node.request_base_motion(wiring.Message(False))
+        self.assertTrue(self.node.base_auto_hold)
+        self.assertEqual(self.node.current_speed_cap(), 1000)
+        command = types.SimpleNamespace(linear=types.SimpleNamespace(x=0.2, y=0),
+                                        angular=types.SimpleNamespace(z=0))
+        self.node.cmd_cb(command)
         self.assertEqual(self.node.current_speed_cap(), 100)
-        self.node.base_request_cb(wiring.Message(0))
-        self.assertFalse(self.node.base_auto_hold)
+        self.node.request_base_motion(wiring.Message(False))  # 人工false不释放命令帽.
+        self.assertEqual(self.node.current_speed_cap(), 100)
+        zero = types.SimpleNamespace(linear=types.SimpleNamespace(x=0, y=0),
+                                     angular=types.SimpleNamespace(z=0))
+        self.node.cmd_cb(zero)
         self.assertEqual(self.node.current_speed_cap(), 1000)
 
-    def test_release_while_moving_retains_cap_but_revokes_permit(self):
+    def test_release_while_moving_revokes_permit_without_cap(self):
+        # 无命令即无速度帽;auto_hold只卡许可,不再压速.
         self.stationary()
         self.node.base_request_cb(wiring.Message(123))
         self.node.parking.odometry(0.1, 0, 0)
         self.node.base_request_cb(wiring.Message(0))
         self.assertTrue(self.node.base_auto_hold)
-        self.assertEqual(self.node.current_speed_cap(), 100)
+        self.assertEqual(self.node.current_speed_cap(), 1000)
         self.assertEqual(self.node.base_permit_id(self.node.axis.status()), 0)
 
     def test_fault_revokes_sequence_permit(self):

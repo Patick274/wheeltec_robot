@@ -2,11 +2,13 @@
   <!-- ============================================================
     快速复位: 悬空卡死时一条命令把柱子收回下限位 (2026-12-02事故后新增)
 
-    用法: cd ~/wheeltec_robot/src/all_control_command/launch
-          roslaunch quick_home.launch
+    用法: roslaunch all_control_command quick_home.launch   (任意目录可跑)
+    结果: 绿色✓横幅=已回位; 红色✗横幅=未回位(原因+处置);
+          横幅后"REQUIRED process has died"是roslaunch固定话术, 节点是正常退出.
     场景: 柱子悬在空中且键盘无法使能(坐标确认丢失/会话重启后的死锁),
           或任何需要无条件收回下限位的场合.
-    前提: /lift节点没在跑! start_all在跑就先Ctrl+C, 否则双主站抢SDO.
+    优先级最高(安全保护): /lift在跑会自动kill接管CAN, 无需先停start_all;
+          start_all级联关停属预期, 完成后重新启动即可.
     过程: 直连CAN速度模式, 1000rpm巡航(与键盘上升同速) ->
           减速区(约100mm, 读lift.yaml的keyboard_down_slow_counts) ->
           100rpm压到下限位开关, 触发即零速撤使能, 完成后自动退出.

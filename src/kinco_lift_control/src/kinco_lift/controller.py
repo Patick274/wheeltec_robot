@@ -77,6 +77,8 @@ class LiftConfig:
         if self.zones and (self.zones.fast > self.max_rpm
                            or self.zones.fast * self.mm_rev / 60 > self.max_speed):
             raise LiftError('Keyboard cruise speed exceeds configured speed cap.')
+        # 原始参数快照供update_speed_zones热更新;lower/upper等不动项保持原值.
+        self.zone_params = dict(params)
 
     def validate_motion(self, require_travel=True):
         """同时确认运动许可,调试完成,驱动器限位和有效机械标定."""
@@ -389,6 +391,25 @@ class LiftController:
         self._wait_word(lambda w: w & 0x6F == 0x27)
         if self.sdo.read(0x6061, size=1, signed=True) != mode:
             raise LiftError('Effective operating mode differs from requested mode.')
+
+    def update_speed_zones(self, fast, slow, up_slow, down_slow, margin_mm):
+        """热更新键盘速度区;仅在轴静止且未使能时接受,校验通过后原子替换zones."""
+        with self.lock:
+            if (self.armed or self.busy or self.stopping or self.recovering
+                    or self.upper_escape_phase or self.latched):
+                raise LiftReject('Enabled/moving; disable and stand still first.')
+            if abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftReject('Axis still moving.')
+            params = dict(self.cfg.zone_params)
+            params.update(keyboard_cruise_rpm=float(fast), keyboard_approach_rpm=float(slow),
+                          keyboard_up_slow_counts=int(up_slow),
+                          keyboard_down_slow_counts=int(down_slow),
+                          keyboard_stop_margin_mm=float(margin_mm))
+            zones = SpeedZones(params, self.cfg.counts, self.cfg.mm_rev, self.cfg.direction)
+            if zones.fast > self.cfg.max_rpm or zones.fast * self.cfg.mm_rev / 60 > self.cfg.max_speed:
+                raise LiftReject('Cruise exceeds configured caps.')
+            self.cfg.zones = zones
+            self.cfg.zone_params = params
 
     def enable(self, keyboard=False):
         """显式使能:检查条件 -> 关断旧指令 -> 配置 -> 6/7/F状态握手."""
@@ -918,12 +939,14 @@ class LiftController:
                 time.monotonic() - self.key_time > self.cfg.keyboard_timeout):
             self.keyboard_halt('Keyboard heartbeat expired; release arrows before resuming.')
         if self.key_direction and not self.neutral_required:
-            rpm = zones.rpm(self.position, self.key_direction, lower, upper)
-            if rpm == 0:
+            zone_rpm = zones.rpm(self.position, self.key_direction, lower, upper)
+            if zone_rpm == 0:
                 self.keyboard_halt('Directional endpoint/limit reached; release arrows.')
             else:
-                rpm = min(abs(rpm), self._speed_cap()) * self.key_direction
-                self.slow_latched = self.slow_latched or abs(rpm) <= zones.slow
+                # 慢速锁存只看位置分区(接近端点),不能看底盘限速后的rpm——
+                # moving_max_rpm与approach同为100,底盘抖动会误锁慢速直到松键.
+                self.slow_latched = self.slow_latched or abs(zone_rpm) <= zones.slow
+                rpm = min(abs(zone_rpm), self._speed_cap()) * self.key_direction
                 if self.slow_latched:
                     rpm = min(abs(rpm), zones.slow) * self.key_direction
                 self._set_keyboard_rpm(rpm)

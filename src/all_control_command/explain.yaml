@@ -76,6 +76,26 @@
 #   任意未映射键 = 底盘+升降 双停
 #   q / Ctrl+C  = 双停并退出键盘节点
 #   e 键已废弃(旧使能键), 按了=停止, 误按安全
+
+# ---------- 调参界面(12-02新增,三种前端共用服务端热更新+持久化) ----------
+# 三种界面调同一套参数,改哪个都立即生效且写回yaml,互相一致.
+# 可调项: 升降快/慢速(rpm) | 上行降速点距上限位(mm) | 下行降速点距下限位(mm)
+#        | 停止余量(mm) | 底盘线速度(m/s) | 底盘角速度(rad/s).
+# 安全锁: 升降柱使能/运动中禁止改升降速度区(服务端拒绝+前端提示/回滚);
+#        底盘速度随时可调(约1s键盘窗口生效).
+#
+# [Web] ★手机/电脑推荐: start_all已带起, 浏览器开 http://<Jetson_IP>:8088
+#       滑条+数字输入, 状态每秒轮询; 锁定时"保存升降速度区"按钮禁用.
+#       仅局域网无认证, 勿暴露公网.
+# [rqt] ★电脑桌面推荐: rosrun rqt_reconfigure rqt_reconfigure
+#       左侧选 /lift(升降5项) 和 /combined_keyboard(底盘2项);
+#       锁定时拖动值自动弹回当前值. 需显示环境(Jetson本地桌面或SSH X转发).
+# [终端] 独立终端窗口: rosrun kinco_lift_control param_tuner.py
+#       1-7选参数, Enter确认/Esc放弃 | s保存 r重读 q退出.
+#
+# 持久化: 升降由lift服务端写回lift.yaml(写前自动.bak备份);
+#        底盘由combined_keyboard检测rosparam变化自动写base_speeds.yaml
+#        (节流5s, 键盘1/2键也走此统一通道). 重启后仍是调好的值.
 #
 # ---------- 旧分体键盘(备选,键位略有不同) ----------
 # 升降 rosrun kinco_lift_control lift_keyboard.py:

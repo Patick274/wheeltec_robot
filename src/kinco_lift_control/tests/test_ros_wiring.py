@@ -41,7 +41,8 @@ def ros_stubs(params):
         'std_msgs.msg': ['Bool', 'Float64', 'Int8', 'String', 'UInt64'],
         'std_srvs.srv': ['SetBool', 'SetBoolResponse', 'Trigger', 'TriggerResponse'],
         'kinco_lift_control.srv': ['MoveLift', 'MoveLiftResponse', 'JogLift', 'JogLiftResponse',
-                                 'MoveTopHeight', 'MoveTopHeightResponse'],
+                                 'MoveTopHeight', 'MoveTopHeightResponse',
+                                 'UpdateSpeedZones', 'UpdateSpeedZonesResponse'],
     }
     for module_name, names in groups.items():
         parent_name = module_name.split('.')[0]
@@ -50,6 +51,14 @@ def ros_stubs(params):
         for name in names:
             setattr(module, name, Response if name.endswith('Response') else Message)
         modules[module_name] = module
+    # dynamic_reconfigure服务端与catkin生成的cfg模块;桩只要求可实例化,不触发回调.
+    dyn = types.ModuleType('dynamic_reconfigure.server')
+    dyn.Server = Mock()
+    modules['dynamic_reconfigure'] = types.ModuleType('dynamic_reconfigure')
+    modules['dynamic_reconfigure.server'] = dyn
+    cfg = types.ModuleType('kinco_lift_control.cfg')
+    cfg.LiftSpeedZonesConfig = cfg.BaseSpeedConfig = type('Config', (), {})
+    modules['kinco_lift_control.cfg'] = cfg
     return modules, rospy, proxies
 
 

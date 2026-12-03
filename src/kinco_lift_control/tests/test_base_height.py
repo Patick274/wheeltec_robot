@@ -17,18 +17,27 @@ class MovingChassisTests(unittest.TestCase):
         self.p.odometry(0, 0, 0)
         self.p.stationary_since -= 1
 
-    def test_stationary_can_cruise_and_command_immediately_reduces_cap(self):
-        self.assertEqual(self.p.speed_limit_rpm(1000, 100), 1000)
+    def test_command_active_follows_command_presence_only(self):
+        self.assertFalse(self.p.command_active())
         self.p.command(0.2, 0, 0)
-        self.assertEqual(self.p.speed_limit_rpm(1000, 100), 100)
+        self.assertTrue(self.p.command_active())
         self.assertEqual(self.p.health_reason(), '')
-        self.assertTrue(self.p.reason())  # 旧严格停车策略仍可选.
+        self.assertTrue(self.p.reason())  # 严格停车确认仍按旧语义.
+        self.p.command(0, 0, 0)
+        self.assertFalse(self.p.command_active())
 
-    def test_actual_linear_and_angular_movement_reduce_cap(self):
+    def test_measured_motion_never_counts_as_command(self):
+        # 柱子晃动/底盘滚动只影响互锁与许可握手,不能冒充命令压速度帽.
         for vx, vy, wz in ((0.1, 0, 0), (0, 0.1, 0), (0, 0, 0.1)):
             self.p.odometry(vx, vy, wz)
-            self.assertEqual(self.p.speed_limit_rpm(1000, 100), 100)
+            self.assertFalse(self.p.command_active())
             self.assertEqual(self.p.health_reason(), '')
+            self.assertTrue(self.p.reason())
+
+    def test_command_stream_loss_expires_active(self):
+        self.p.command(0.2, 0, 0)
+        self.p.command_time -= 1
+        self.assertFalse(self.p.command_active())
 
     def test_stale_or_invalid_is_not_merely_slow(self):
         self.p.odom_time -= 10
@@ -39,14 +48,14 @@ class MovingChassisTests(unittest.TestCase):
         self.p.command(0, float('inf'), 0)
         self.assertIn('invalid', self.p.health_reason())
 
-    def test_dwell_after_motion_is_also_slow(self):
+    def test_dwell_after_motion_still_blocks_parking_reason(self):
         self.p.command(0.1, 0, 0)
         self.p.command(0, 0, 0)
         self.p.odometry(0, 0, 0)
         self.p.dwell = 1
-        self.assertEqual(self.p.speed_limit_rpm(1000, 100), 100)
+        self.assertTrue(self.p.reason())
         self.p.stationary_since -= 2
-        self.assertEqual(self.p.speed_limit_rpm(1000, 100), 1000)
+        self.assertEqual(self.p.reason(), '')
 
 
 class HeightAndSpeedTests(unittest.TestCase):
@@ -124,7 +133,9 @@ class HeightAndSpeedTests(unittest.TestCase):
         self.axis.move(0.5, 37.5, jog=True)
         self.assertEqual(self.axis.position_rpm, 100)
 
-    def test_keyboard_also_caps_when_chassis_starts(self):
+    def test_keyboard_cap_dip_recovers_without_repress(self):
+        # 速度帽抖动(如短暂底盘命令)只临时降速;帽恢复后自动回巡航,无需松键重按.
+        # 2026-12-02根因:旧实现把帽后rpm喂给慢速锁存,一次100帽抖即永久慢速.
         self.axis.confirm_keyboard_coordinates()
         self.axis.enable(keyboard=True)
         self.axis.keyboard_command(0)
@@ -135,7 +146,32 @@ class HeightAndSpeedTests(unittest.TestCase):
         self.assertEqual(self.axis.command_rpm, 100)
         self.cap = 1000
         self.axis.poll()
+        self.assertEqual(self.axis.command_rpm, 1000)
+
+    def teleport(self, counts):
+        # 注入位置并同步跳变检测基准,只用于跨巡航区长距离位移.
+        self.bus.position = counts
+        self.bus.od[(0x6063, 0)][2] = counts
+        self.axis.feedback_position = counts
+
+    def test_approach_zone_still_latches_slow_until_release(self):
+        # 位置分区慢速锁存保留:进接近区后位置抖动不回快速,松键重按(已停稳)才解除.
+        self.axis.confirm_keyboard_coordinates()
+        self.axis.enable(keyboard=True)
+        self.axis.keyboard_command(0)
+        self.axis.keyboard_command(1)
+        self.assertEqual(self.axis.command_rpm, 1000)
+        self.teleport(119390000)  # up_switch边界, 分区给慢速
+        self.axis.poll()
         self.assertEqual(self.axis.command_rpm, 100)
+        self.teleport(119390000 - 100000)  # 抖回巡航区(留出100rpm爬行余量), 锁存不放行
+        self.axis.poll()
+        self.assertEqual(self.axis.command_rpm, 100)
+        self.axis.keyboard_command(0)
+        self.axis.poll()  # 仿真器落实零速
+        self.axis.keyboard_command(0)  # 静止确认, 解除中立要求
+        self.axis.keyboard_command(1)  # 重按: 锁存已清且仍在巡航区
+        self.assertEqual(self.axis.command_rpm, 1000)
 
     def test_feedback_loss_still_stops_not_permission_to_move_slowly(self):
         self.start_position()

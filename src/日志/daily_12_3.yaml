@@ -1,0 +1,127 @@
+# ============================================================
+# 工作日志 daily_12_3 (2026-12-03, 北京时间)
+# 主题: all_control_command包化 → 升降"快-慢-重按"根因(速度帽误触发+
+#       慢速锁存误判) → 用户决策"速度帽只跟底盘命令" → quick_home结论横幅
+#       + 最高优先级自动接管
+# ============================================================
+
+date: 2026-12-03
+robot: wheeltec senior + Kinco FD125 升降柱 (SMK60S-0040 电机, 4190mm 行程, 24V 供电)
+scope: launch包化; 键盘升降速度异常根因与策略调整; quick_home交互与抢占; 测试桩兼容并行改动; 调参三界面(Web/rqt/TUI)统一热更新+持久化
+
+# ---------- 事件经过(按时间) ----------
+事件经过:
+  1. 用户问为什么roslaunch要先cd进launch目录. 原因: all_control_command只有
+     launch/和explain.yaml, 没有package.xml/CMakeLists.txt, 不是ROS包,
+     roslaunch只能按文件路径找. 补齐两个文件(纯launch包) → catkin_make通过
+     → rospack find / roslaunch 包名 文件 在任意目录可用; .bashrc已自动source.
+  2. 用户报告键盘上升"先快速→变慢→再按上键又快速→又变慢". 读代码+配置定位:
+     速度帽两触发源(门控measured_motion请求→base_auto_hold; odom噪声超
+     5mm/s地板→speed_limit_rpm)都把帽压到100; 而slow_latched判断用的是
+     min(分区,cap)之后的rpm——帽抖一次即abs(100)<=zones.slow(100)永久锁慢,
+     松键重按才清. base_moving_max_rpm与keyboard_approach_rpm恰好同为100,
+     一次100ms级抖动即锁. 柱子加减速晃动底座→轮速反馈/odom噪声→循环复现.
+  3. 关键判据: "只降不升"是11月初刻意设计(test_keyboard_also_caps_when_chassis_starts
+     与位置模式同语义), 不是bug本身——是被晃动/噪声误触发. 用户拍板:
+     "监测改成我有没有给底盘发命令, 有命令→低速模式".
+  4. 顺带破案: 12-02凌晨遗留"位置模式~100-170rpm速度异常"同源——
+     那晚ttyUSB1掉线→/odom过期→旧speed_limit_rpm恒给100; 新策略下不再发生.
+  5. quick_home完成时roslaunch打"REQUIRED process has died!"用户觉得像故障.
+     实为required节点正常退出的固定话术. 处理: 退出前打印结论横幅压过话术,
+     绿✓=已回位(触发/停稳位置/用时/下一步), 红✗=未回位(分场景原因+处置,
+     含Ctrl+C与CAN异常); launch注释注明话术属正常.
+  6. 用户定"quick_home最高优先级, 这是安全保护". 原/lift存活拒绝启动改为
+     自动接管: rosnode kill /lift(SIGTERM正常清理: 停机+释放CAN) →
+     start_all因/lift是required级联关停(预期) → 10s等待, 失败才红叉
+     提示手动/硬件急停. 紧急情况零前置步骤.
+  7. 并行会话(调参功能)同时进行: UpdateSpeedZones.srv热更新 + param_tuner TUI
+     + dynamic_reconfigure + persist写回yaml + base_speeds.yaml, 与本日志改动
+     无代码重叠; 其新增import导致节点测试无法加载, 测试桩已补齐兼容
+     (srv名单 + dynamic_reconfigure.server + kinco_lift_control.cfg).
+  8. 并行会话调参三界面收尾: Web(8088内嵌HTTP零依赖)+rqt(dynamic_reconfigure
+     双节点)+终端TUI统一走/lift/update_speed_zones服务端热更新; 持久化统一:
+     升降由服务端写lift.yaml(.bak备份+读回验证), 底盘由combined_keyboard
+     检测rosparam变化自动写base_speeds.yaml(节流5s,1/2键同通道).
+     simulate三前端综合验证8/8(dyn首次同步/persist/锁定回滚/Web页面/state/
+     lift持久化/超速拒绝/底盘set_param). web server已加入start_all带起
+     (不占TTY); 手动在launch未就绪时单独拉web会触发master空窗竞争, 禁止.
+
+# ---------- 根因分析 ----------
+根因:
+  直接原因: 慢速锁存的判断输入用了"被底盘限速后的rpm"而不是"位置分区本意的rpm",
+    底盘帽一次抖动(恰好降到100==approach慢速值)即被当成"进入接近区"永久锁慢.
+  触发源: ①底盘门控feedback_moving(柱子晃动带动轮子微动)以20Hz申请
+    base_motion_request→base_auto_hold→帽100; ②/odom实测超5mm/s噪声地板
+    或0.5s过期→speed_limit_rpm给100.
+  设计教训: 安全锁存类特性的判据要用"意图值"而非"外部受限后的实际值";
+    两个独立限值(moving_max/approach)取同数会掩盖触发源, 排查应先看
+    status的base_speed_limit_rpm/base_auto_hold/parking_interlock三字段.
+  刻意特性边界: "底盘动过→只降不升须重按"本身保留于位置模式(6081在线只降不升);
+    键盘模式按用户决策改为命令驱动、帽恢复自动回升, 重按不再是必需动作.
+
+# ---------- 今日改动清单 ----------
+改动:
+  包化:
+    - all_control_command: +package.xml +CMakeLists.txt(纯launch包), 编译通过;
+      roslaunch all_control_command xxx.launch 任意目录/tab补全可用.
+  速度帽策略(用户决策: 只跟/cmd_vel命令):
+    - interlock.py: command()记录command_time; 新增command_active(timeout=0.5)
+      (命令流中断按无命令); 删除speed_limit_rpm(旧odom稳定性限速).
+    - lift_node.py current_speed_cap: base_motion_requested(人工服务)或
+      command_active→min(max,moving_max), 否则max; base_auto_hold只参与许可握手.
+    - controller.py _keyboard_poll: slow_latched改用zone_rpm(帽前)判断;
+      帽抖只临时降速, 帽恢复自动回升, 位置分区锁存语义不变.
+  quick_home:
+    - banner() 绿✓/红✗结论横幅; 成功含触发/停稳/用时/下一步提示.
+    - preempt_lift(): /lift在跑自动rosnode kill接管; 10s超时红叉+急停提示.
+    - __main__捕获KeyboardInterrupt(130)/异常(1)均打印红叉+处置.
+    - quick_home.launch注释: 用法改包名直启+话术说明+优先级说明.
+  测试(213跑, 仅剩1项既有失败):
+    - test_base_height: MovingChassisTests改写为command_active语义
+      (命令在/命令零/命令流断/实测运动不冒充命令/驻留仍卡reason);
+      keyboard帽抖恢复用例(100→恢复1000无重按); 新增接近区锁存保留用例
+      (teleport注入位置, 锁存不受帽影响, 松键停稳重按才解除).
+    - test_p1_regressions: 许可序列用例改cmd_cb注入命令; 新增
+      gate_request_alone_no_longer_caps; release_while_moving改cap随命令释放.
+    - test_ros_wiring桩: +UpdateSpeedZones srv名单; +dynamic_reconfigure.server
+      (Mock Server); +kinco_lift_control.cfg(LiftSpeedZones/BaseSpeedConfig).
+  调参界面(并行会话,三前端共用服务端):
+    - srv/UpdateSpeedZones.srv + controller.update_speed_zones(静止未使能校验,
+      原子替换zones) + lift_node注册服务.
+    - 服务端统一持久化: lift.launch+config_path param, kinco_lift/persist.py
+      行级写回lift.yaml(.bak+读回验证); param_tuner简化为只调服务+set_param底盘.
+    - rqt: cfg/LiftSpeedZones.cfg(mm友好值)+cfg/BaseSpeed.cfg; lift_node dyn_rec
+      server(回调mm→counts,失败回滚config); combined_keyboard dyn_rec server+
+      每秒检测变化自动写base_speeds.yaml(1/2键统一持久化).
+    - Web: web_param_server.py(内嵌http.server 8088, GET页面+state+POST lift/base);
+      已加进start_all.launch带起(不占TTY).
+    - CMakeLists+package.xml: dynamic_reconfigure依赖+cfg编译.
+  文档:
+    - README/explain.yaml: 速度帽触发源改为命令; 断链行改"命令在则低速命令停即恢复".
+    - all_control_command/explain.yaml: +调参界面说明(三种前端用法/安全锁/持久化).
+    - P1_FIXES.md: 旧"实测零速1秒释放限速/失联不放开速度"两行标注2026-12-02作废.
+
+# ---------- 遗留问题(待查/待办) ----------
+遗留问题:
+  - 实机验证(未做, 建议按序):
+    ①start_all按住上键全程1000rpm不掉速(原故障复现路径)
+    ②升降中按底盘键即降100rpm, 松开底盘键约0.5s内自动回1000rpm(不用重按)
+    ③start_all存活下起quick_home: preempt两行→start_all级联关停→收回→绿勾
+    ④quick_home各红叉场景至少看过/lift未停妥超时以外的正常路径.
+  - test_configuration断言物理yaml锁定(motion_enabled=False)vs现yaml=True:
+    既有失败(12-01验收窗口配置漂移), 规则去留待用户/GPT定.
+  - 并行会话调参三界面simulate已验证(8/8); 待实机: ①底盘yaml写回(start_robot时
+    Web/rqt改底盘速度→约1s键盘窗口生效→base_speeds.yaml被写) ②armed后完整poll链
+    (simulate缺6410, 需实物验证) ③cfg已由catkin_make编译通过, 重启lift.launch验证
+    冷加载新值 ④web server已随start_all带起, 浏览器开http://<Jetson_IP>:8088验证页面.
+  - 12-02遗留ttyUSB1重新枚举(USB接触)与本日无关, 仍挂账.
+
+# ---------- 操作教训(并入长期记忆) ----------
+教训:
+  - 工具类一次性节点退出前打印结论横幅(绿✓/红✗), 否则roslaunch required
+    话术"has died"会把正常退出读成故障.
+  - 安全恢复工具要幂等+最高优先级: 紧急时不能有"先手动停XX"的前置步骤;
+    kill走SIGTERM正常清理(停机+释放CAN), 不用脏杀; required级联关停是特性.
+  - 排查"速度/限速类"异常先读/lift/status三个字段:
+    base_speed_limit_rpm(当前帽) / base_auto_hold(门控请求) / parking_interlock(互锁原因),
+    再对commanded_rpm, 比猜代码路径快.

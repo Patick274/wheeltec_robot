@@ -13,10 +13,14 @@ import sys
 import time
 
 import rospy
+import rospkg
+import yaml
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Int8, String
 from std_srvs.srv import SetBool, Trigger
 from kinco_lift.teleop import ArrowParser
+from dynamic_reconfigure.server import Server as DynServer
+from kinco_lift_control.cfg import BaseSpeedConfig
 
 # 底盘按键(差速); 与升降安全键不冲突, 冲突时ArrowParser以安全键为准
 CHASSIS_KEYS = {
@@ -56,6 +60,7 @@ class CombinedKeyboard:
         self.base_x, self.base_th, self.last_move = 0.0, 0.0, None
         self.control_speed, self.control_turn = 0.0, 0.0
         self.base_hold_s = 0.5  # 无新移动键超过0.5s底盘目标回零(依赖终端按键重复)
+        self._reload_n = 0  # 每20次循环(约1s)重读一次底盘速度rosparam,支持外部热调
         self.parser = ArrowParser(extra_keys=CHASSIS_KEYS)
         # ROS接口
         self.lift_pub = rospy.Publisher(self.ns + '/keyboard_command', Int8, queue_size=1)
@@ -65,6 +70,17 @@ class CombinedKeyboard:
         self.confirm = rospy.ServiceProxy(self.ns + '/confirm_keyboard_coordinates', Trigger)
         self.reanchor = rospy.ServiceProxy(self.ns + '/reference_from_frame', Trigger)
         self.halt = rospy.ServiceProxy(self.ns + '/keyboard_stop', Trigger)
+        # rqt底盘调参入口;首次回调只同步显示值
+        self._dyn_first = True
+        self.dyn_base_srv = DynServer(BaseSpeedConfig, self.dyn_base_cb, namespace='~')
+        # 任何前端set_param后自动写回yaml的节流状态
+        self._last_saved = (self.speed, self.turn)
+        self._last_write = 0.0
+        try:
+            self.base_yaml_path = os.path.join(
+                rospkg.RosPack().get_path('all_control_command'), 'config', 'base_speeds.yaml')
+        except rospkg.ResourceNotFound:
+            self.base_yaml_path = None
 
     # ---------- 升降(逻辑与lift_keyboard.py一致) ----------
     def status_cb(self, msg):
@@ -124,6 +140,30 @@ class CombinedKeyboard:
         except rospy.ServiceException as exc:
             rospy.logerr('Resume service failed: %s', exc)
 
+    def dyn_base_cb(self, config, level):
+        """rqt底盘调参回调;首次只同步显示,改动写rosparam由重读循环统一持久化."""
+        if self._dyn_first:
+            self._dyn_first = False
+            config['base_linear_speed'] = self.speed
+            config['base_angular_speed'] = self.turn
+            return config
+        self.speed = round(float(config['base_linear_speed']), 4)
+        self.turn = round(float(config['base_angular_speed']), 4)
+        rospy.set_param('~base_linear_speed', self.speed)
+        rospy.set_param('~base_angular_speed', self.turn)
+        print('base speed %.3f m/s, turn %.3f rad/s' % (self.speed, self.turn))
+        return config
+
+    def _write_base_yaml(self):
+        if self.base_yaml_path is None:
+            raise ValueError('all_control_command package not found.')
+        with open(self.base_yaml_path, 'w') as handle:
+            handle.write('# 底盘键盘初始速度;start_all.launch加载到/combined_keyboard/命名空间.\n'
+                         '# param_tuner/rqt/Web与1/2键热调后写回此文件,重启后仍是新值.\n')
+            yaml.safe_dump({'base_linear_speed': self.speed,
+                            'base_angular_speed': self.turn},
+                           handle, default_flow_style=False, sort_keys=False)
+
     # ---------- 动作分发 ----------
     def action(self, action):
         if isinstance(action, tuple):
@@ -137,6 +177,9 @@ class CombinedKeyboard:
             elif action[0] == 'speed':
                 self.speed = round(self.speed * action[1], 4)
                 self.turn = round(self.turn * action[1], 4)
+                # set_param持久化到参数服务器,param_tuner与下次重读都能拿到
+                rospy.set_param('~base_linear_speed', self.speed)
+                rospy.set_param('~base_angular_speed', self.turn)
                 print('base speed %.3f m/s, turn %.3f rad/s' % (self.speed, self.turn))
             return True
         if action in ('up', 'down'):
@@ -208,6 +251,21 @@ class CombinedKeyboard:
                     if not self.action(action):
                         running = False
                         break
+                self._reload_n = (self._reload_n + 1) % 20
+                if self._reload_n == 0:
+                    # param_tuner/rqt/Web等外部工具set_param后约1s内生效
+                    self.speed = float(rospy.get_param('~base_linear_speed', self.speed))
+                    self.turn = float(rospy.get_param('~base_angular_speed', self.turn))
+                    # 检测变化写回yaml持久化(节流5s);1/2键set_param也走此统一通道
+                    now = time.monotonic()
+                    if ((self.speed, self.turn) != self._last_saved
+                            and now - self._last_write >= 5.0):
+                        try:
+                            self._write_base_yaml()
+                            self._last_saved = (self.speed, self.turn)
+                            self._last_write = now
+                        except (OSError, ValueError) as exc:
+                            rospy.logwarn('base_speeds.yaml persist failed: %s', exc)
                 self.publish_lift()
                 self.publish_base()
         finally:
@@ -224,7 +282,8 @@ class CombinedKeyboard:
 
 
 if __name__ == '__main__':
-    rospy.init_node('combined_keyboard', anonymous=True)
+    # 固定节点名:私有param路径稳定为/combined_keyboard/*,供param_tuner热调.
+    rospy.init_node('combined_keyboard')
     try:
         CombinedKeyboard().run()
     except (KeyboardInterrupt, rospy.ROSInterruptException):

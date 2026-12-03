@@ -8,6 +8,8 @@
         output="screen" respawn="false" required="true">
     <!-- 配置加载到节点私有命名空间;explain.yaml是说明文档,不要加载为参数. -->
     <rosparam command="load" file="$(arg config)"/>
+    <!-- 持久化写回路径;服务端update_speed_zones成功后写此yaml(热更新统一持久化). -->
+    <param name="config_path" value="$(arg config)"/>
     <rosparam if="$(arg simulate)" command="load"
               file="$(find kinco_lift_control)/config/simulation.yaml"/>
     <param name="simulate" type="bool" value="$(arg simulate)"/>

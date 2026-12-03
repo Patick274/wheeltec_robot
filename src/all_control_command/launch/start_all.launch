@@ -40,6 +40,9 @@
        升降: 方向键升降, c确认坐标, 空格使能, ESC停
        底盘: u i o/j k l/m , .移动, k停, 1/2调速 -> /cmd_vel_teleop进twist_mux -->
   <node pkg="kinco_lift_control" type="combined_keyboard.py" name="combined_keyboard"
-        if="$(arg keyboard)" launch-prefix="xterm -T 键盘控制 -fa Monospace -fs 12 -e"/>
+        if="$(arg keyboard)" launch-prefix="xterm -T 键盘控制 -fa Monospace -fs 12 -e">
+    <rosparam command="load" file="$(find all_control_command)/config/base_speeds.yaml"/>
+  </node>
+  <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"/>
 
 </launch>

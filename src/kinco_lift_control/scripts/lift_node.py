@@ -18,10 +18,14 @@ from std_msgs.msg import Bool, Float64, Int8, String, UInt64
 from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
 from kinco_lift_control.srv import MoveLift, MoveLiftResponse, JogLift, JogLiftResponse
 from kinco_lift_control.srv import MoveTopHeight, MoveTopHeightResponse
+from kinco_lift_control.srv import UpdateSpeedZones, UpdateSpeedZonesResponse
 from kinco_lift.canopen import CanError, SdoClient, SocketCan
 from kinco_lift.controller import LiftConfig, LiftController, LiftError, LiftReject
 from kinco_lift.interlock import ParkingInterlock
+from kinco_lift import persist
 from kinco_lift.simulator import SimulatedCan
+from dynamic_reconfigure.server import Server as DynServer
+from kinco_lift_control.cfg import LiftSpeedZonesConfig
 
 
 class LiftNode:
@@ -30,12 +34,14 @@ class LiftNode:
         params = rospy.get_param('~', {})
         self.simulate = bool(params.get('simulate', False))
         self.cfg = LiftConfig(params)
+        # update_speed_zones热更新成功后写回此yaml;缺省不持久化只告警.
+        self.config_path = params.get('config_path')
         require_feedback = bool(params.get('require_base_feedback', params.get('require_base_stationary', True)))
         if not self.simulate and not require_feedback:
             raise LiftError('Physical operation requires fresh chassis feedback.')
         self.allow_moving = bool(params.get('allow_lift_while_base_moving', True))
         self.base_motion_requested = False
-        # 自动底盘请求与人工服务分开;心跳丢失撤销许可,但不释放100rpm限制.
+        # 自动底盘请求只参与许可握手(心跳丢失即撤销);速度帽不看它,只看/cmd_vel命令.
         self.base_auto_hold = False
         self.base_request_id = 0
         self.base_request_time = None
@@ -95,13 +101,17 @@ class LiftNode:
             rospy.Service('~jog', JogLift, self.jog),
             rospy.Service('~enable_keyboard', SetBool, self.enable_keyboard),
             rospy.Service('~confirm_keyboard_coordinates', Trigger, self.confirm_keyboard),
-            rospy.Service('~keyboard_stop', Trigger, self.keyboard_stop)]
+            rospy.Service('~keyboard_stop', Trigger, self.keyboard_stop),
+            rospy.Service('~update_speed_zones', UpdateSpeedZones, self.update_speed_zones)]
         self.services.extend([
             rospy.Service('~move_top_height', MoveTopHeight, self.move_top_height),
             rospy.Service('~request_base_motion', SetBool, self.request_base_motion)])
         self.poll_hz = float(params.get('poll_hz', 10))
         if not math.isfinite(self.poll_hz) or not 5 <= self.poll_hz <= 20:
             raise LiftError('poll_hz must be between 5 and 20.')
+        # rqt调参入口;mm友好值,回调内部换算counts.首次回调只同步显示不调update.
+        self._dyn_first = True
+        self.dyn_zones_srv = DynServer(LiftSpeedZonesConfig, self.dyn_zones_cb, namespace='~')
         rospy.on_shutdown(self.shutdown)
         rospy.logwarn('SIMULATION: no physical CAN access.' if self.simulate else
                       'FD125 started disabled. No automatic enable, homing or reconnect.')
@@ -120,12 +130,13 @@ class LiftNode:
         self._run(self.axis.apply_speed_limits)
 
     def current_speed_cap(self):
-        if self.base_motion_requested or self.base_auto_hold:
+        """低速帽只看"操作者正在给底盘发命令";柱子晃动/门控请求/odom噪声不再压速."""
+        if self.base_motion_requested or self.parking.command_active():
             return min(self.cfg.max_rpm, self.cfg.moving_max_rpm)
-        return self.parking.speed_limit_rpm(self.cfg.max_rpm, self.cfg.moving_max_rpm)
+        return self.cfg.max_rpm
 
     def base_request_cb(self, msg):
-        """非零序号持续申请低速许可;0只有在底盘确认停稳后才释放自动限速."""
+        """非零序号持续申请底盘运动许可;0只有在底盘确认停稳后才释放自动请求标记."""
         def request():
             self.base_request_id = int(msg.data)
             self.base_request_time = time.monotonic()
@@ -209,6 +220,67 @@ class LiftNode:
     def keyboard_stop(self, req):
         ok, message = self._run(self.axis.operator_halt)
         return TriggerResponse(ok, 'Halt requested; confirm actual standstill in /lift/status.' if ok else message)
+
+    def update_speed_zones(self, req):
+        ok, message = self._run(
+            lambda: self.axis.update_speed_zones(req.fast_rpm, req.slow_rpm,
+                                                 req.up_slow_counts, req.down_slow_counts,
+                                                 req.stop_margin_mm))
+        if ok:
+            try:
+                self._persist_zones(req.fast_rpm, req.slow_rpm, req.up_slow_counts,
+                                    req.down_slow_counts, req.stop_margin_mm)
+            except (OSError, ValueError) as exc:
+                message = 'Hot-updated, but yaml persist failed (restart reverts): %s' % exc
+                rospy.logerr(message)
+        return UpdateSpeedZonesResponse(ok, message)
+
+    def _persist_zones(self, fast, slow, up_slow, down_slow, margin):
+        """热更新成功后统一持久化:set_param+写回config_path yaml,供rqt/Web/TUI共用."""
+        values = {
+            'keyboard_cruise_rpm': repr(float(fast)),
+            'keyboard_approach_rpm': repr(float(slow)),
+            'keyboard_up_slow_counts': str(int(up_slow)),
+            'keyboard_down_slow_counts': str(int(down_slow)),
+            'keyboard_stop_margin_mm': repr(float(margin)),
+        }
+        for key, val in values.items():
+            rospy.set_param('~' + key, int(val) if key.endswith('_counts') else float(val))
+        if self.config_path:
+            persist.write_lift_yaml(self.config_path, values)
+        else:
+            rospy.logwarn('No config_path param; speed zones hot-updated but not persisted to yaml.')
+
+    def dyn_zones_cb(self, config, level):
+        """rqt速度区调参回调;armed/运动中拒绝并把显示值回滚为当前zones."""
+        zones = self.cfg.zones
+        if zones is None:
+            return config
+        if self._dyn_first:
+            self._dyn_first = False
+            return self._zones_config(config, zones)
+        per_mm = self.cfg.counts / self.cfg.mm_rev
+        up_slow = int(zones.upper - round(config['up_slow_distance_mm'] * per_mm))
+        down_slow = int(zones.lower + round(config['down_slow_distance_mm'] * per_mm))
+        try:
+            self.axis.update_speed_zones(config['cruise_rpm'], config['approach_rpm'],
+                                         up_slow, down_slow, config['stop_margin_mm'])
+            self._persist_zones(config['cruise_rpm'], config['approach_rpm'],
+                                up_slow, down_slow, config['stop_margin_mm'])
+        except (LiftError, ValueError, OverflowError, OSError) as exc:
+            rospy.logwarn('Dynamic zones update rejected: %s; rollback to current values.', exc)
+            return self._zones_config(config, zones)
+        return config
+
+    def _zones_config(self, config, zones):
+        """config显示值同步为当前zones(回滚或首次初始化)."""
+        per_mm = self.cfg.counts / self.cfg.mm_rev
+        config['cruise_rpm'] = zones.fast
+        config['approach_rpm'] = zones.slow
+        config['up_slow_distance_mm'] = round((zones.upper - zones.up_switch) / per_mm, 1)
+        config['down_slow_distance_mm'] = round((zones.down_switch - zones.lower) / per_mm, 1)
+        config['stop_margin_mm'] = zones.margin_mm
+        return config
 
     def keyboard_cb(self, msg):
         self._run(lambda: self.axis.keyboard_command(msg.data))

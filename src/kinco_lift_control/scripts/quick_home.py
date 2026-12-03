@@ -12,6 +12,12 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
+def banner(ok, message):
+    color, mark = ('\033[1;32m', '✓') if ok else ('\033[1;31m', '✗')
+    print('\n' + color + '=' * 52 + '\n  ' + mark + ' ' + message + '\n'
+          + '=' * 52 + '\033[0m\n', flush=True)
+
+
 class HomeClient:
     def __init__(self):
         self.ns = rospy.get_param('~lift_namespace', '/lift').rstrip('/')
@@ -59,6 +65,7 @@ class HomeClient:
             if not result.success:
                 attempted = False
                 rospy.logerr('Home rejected: %s', result.message)
+                banner(False, '收回请求被拒绝: ' + result.message)
                 return 1
             rospy.loginfo('Home accepted; waiting for fresh lower-limit and standstill feedback.')
             while not rospy.is_shutdown() and time.monotonic() - started < 1810:
@@ -67,6 +74,7 @@ class HomeClient:
                     if not state.get('busy') and not state.get('enabled') and state.get('lower_limit'):
                         complete = True
                         rospy.loginfo('Home complete: lower limit active, stopped and disabled.')
+                        banner(True, '已回位: 新鲜反馈确认下限位有效、停稳且撤使能。')
                         return 0
                     if not state.get('recovering'):
                         raise RuntimeError('Home interrupted or did not enter recovery; inspect /lift/status.')
@@ -74,6 +82,7 @@ class HomeClient:
             raise RuntimeError('Home client shutdown/timeout; requesting stop.')
         except (rospy.ROSException, rospy.ServiceException, RuntimeError, ValueError) as exc:
             rospy.logerr('Home failed: %s', exc)
+            banner(False, '收回未完成: ' + str(exc))
             return 1
         finally:
             if attempted and not complete:

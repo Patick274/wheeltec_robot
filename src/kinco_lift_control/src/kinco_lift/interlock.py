@@ -45,6 +45,7 @@ class ParkingInterlock:
         self.odom_time = None
         self.stationary_since = None
         self.command_moving = False
+        self.command_time = None
         self.invalid_command = False
         self.invalid_odometry = False
 
@@ -79,9 +80,20 @@ class ParkingInterlock:
         moving = self._exceeds(vx, vy, wz, self.cmd_linear, self.cmd_angular)
         with self.lock:
             self.command_moving = moving is True
+            self.command_time = time.monotonic()
             self.invalid_command = moving is None
             if moving is not False:
                 self.stationary_since = None
+
+    def command_active(self, timeout=0.5):
+        """最近timeout秒内收到超deadband的底盘命令;命令流中断按无命令处理.
+
+        升降限速只看操作者命令,不看实测/许可请求——柱子晃动或门控请求
+        不再误触低速(2026-12-02 快-慢-重按循环的根因).
+        """
+        with self.lock:
+            return (self.command_moving and self.command_time is not None
+                    and time.monotonic() - self.command_time <= timeout)
 
     def reason(self):
         """空字符串表示允许;其余字符串可直接显示给操作者."""
@@ -109,15 +121,3 @@ class ParkingInterlock:
             if self.invalid_odometry or self.invalid_command:
                 return 'Chassis odometry/command is non-finite/invalid.'
         return ''
-
-    def speed_limit_rpm(self, stationary_rpm, moving_rpm):
-        """实测运动,非零底盘命令或停车尚未稳定,均采用移动限速."""
-        if not self.required:
-            return stationary_rpm  # 只用于明确的内存模拟.
-        now = time.monotonic()
-        with self.lock:
-            stable = (self.odom_time is not None and now - self.odom_time <= self.timeout
-                      and not self.invalid_odometry and not self.invalid_command
-                      and not self.command_moving and self.stationary_since is not None
-                      and now - self.stationary_since >= self.dwell)
-        return stationary_rpm if stable else moving_rpm

@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>all_control_command</name>
+  <version>0.0.0</version>
+  <description>Launch files collection for wheeltec robot one-key startup and control</description>
+  <maintainer email="phm@todo.todo">phm</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>catkin</buildtool_depend>
+</package>

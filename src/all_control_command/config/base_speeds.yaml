@@ -1,0 +1,4 @@
+# 底盘键盘初始速度;start_all.launch加载到/combined_keyboard/命名空间.
+# param_tuner与1/2键运行时热调后写回此文件,重启后仍是新值.
+base_linear_speed: 0.15
+base_angular_speed: 0.25

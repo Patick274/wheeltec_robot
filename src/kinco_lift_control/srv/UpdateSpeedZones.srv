@@ -1,0 +1,10 @@
+# 键盘速度区热更新:仅在轴静止且未使能时接受;counts是编码器原始计数.
+float32 fast_rpm
+float32 slow_rpm
+int32 up_slow_counts
+int32 down_slow_counts
+float32 stop_margin_mm
+---
+# success=false时什么都没改;message给出拒绝原因(运动/使能中或校验失败).
+bool success
+string message

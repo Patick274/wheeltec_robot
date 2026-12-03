@@ -148,6 +148,7 @@ class LiftController:
         self.closed = False
         # 接管标志:本会话首次试图改变驱动器状态之前置位;纯只读会话退出不得写驱动器.
         self.took_control = False
+        self.home_active = False
         # 只记录close路径的停机回执,不代表电机已停稳;停稳只能由反馈确认.
         self.stop_confirmed = False
         self.guard_thread = threading.Thread(target=self._guard_loop, daemon=True)
@@ -486,6 +487,8 @@ class LiftController:
             self._check_interlock()
             self.poll()
             lower, upper = self._limits()
+            if lower and upper:
+                raise LiftError('Both travel limits active; inspect wiring/IO configuration.')
             if lower:
                 raise LiftReject('Lower limit already active; call reference_here directly.')
             if upper:
@@ -500,8 +503,74 @@ class LiftController:
             self._write(0x60FF, self.recover_velocity, size=4, signed=True)
             self.recover_start = self.position
             self.recover_deadline = time.monotonic() + timeout_s
+            self.recover_halt_started = None
             self.armed = self.recovering = self.busy = True
             self.last_error = 'Recovery descending; confirm lower limit and standstill in /lift/status.'
+
+    def home_to_lower_limit(self, cruise_rpm=100, approach_rpm=100):
+        """显式全程收回,复用正式节点监督;必须先人工确认保留帧并停键盘客户端.
+
+        默认100rpm。提速需另行验收并显式传入;回执只表示启动,不清编码器或建零。
+        """
+        with self.lock:
+            self.cfg.validate_motion()
+            cruise = finite(cruise_rpm, 'home cruise speed')
+            approach = finite(approach_rpm, 'home approach speed')
+            cap = min(self.cfg.max_rpm, 1000, self.cfg.max_speed * 60 / self.cfg.mm_rev)
+            if not 1 <= approach <= min(cruise, 100) or cruise > cap:
+                raise LiftReject('Home speeds require 1 <= approach <= 100 and approach <= cruise <= cap.')
+            if not self.cfg.zones or not self.frame_confirmed:
+                raise LiftReject('Home requires an explicitly confirmed retained encoder frame.')
+            if self.armed or self.busy or self.stopping or self.latched:
+                raise LiftReject('Home requires a disabled, idle, non-faulted axis.')
+            self._check_escape_interlock()
+            self.poll()
+            lower, upper = self._limits()
+            if upper:
+                raise LiftError('Upper or both travel limits active; inspect wiring before home.')
+            if abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftReject('Axis must be stationary before home.')
+            if self.sdo.read(0x6410, sub=3) != self.cfg.counts:
+                raise LiftError('Home feedback precision differs from confirmed frame.')
+            tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
+            if not self.cfg.zones.lower - tolerance <= self.position <= self.cfg.zones.upper + tolerance:
+                raise LiftError('Home position outside confirmed raw frame.')
+            if lower:
+                if abs(self.position - self.cfg.zones.lower) > tolerance:
+                    raise LiftError('Lower switch does not match confirmed raw frame.')
+                self.last_error = 'Already stationary at lower switch; no motion requested.'
+                return
+            distance = (self.position - self.cfg.zones.lower) * self.cfg.mm_rev / self.cfg.counts
+            timeout = max(5, distance / (approach * self.cfg.mm_rev / 60) + 5)
+            if timeout > 1800:
+                raise LiftReject('Home duration exceeds 1800s; inspect speed/distance first.')
+            self.took_control = True
+            self._enable_drive(3)
+            self.poll()
+            self._check_escape_interlock()
+            if any(self._limits()):
+                raise LiftError('Travel limit changed during home enable; inspect before retry.')
+            self.home_cruise, self.home_approach = cruise, approach
+            self.home_lowest = self.position
+            self.home_progress_position, self.home_progress_time = self.position, time.monotonic()
+            self.recover_start = self.position
+            self.recover_deadline = time.monotonic() + timeout
+            self.recover_halt_started = None
+            self.home_active = self.armed = self.recovering = self.busy = True
+            self._set_home_speed()
+            self.last_error = 'Home descending under supervision; confirm lower limit and standstill.'
+
+    def _set_home_speed(self):
+        # 预留200ms轮询周期+理论减速距离;不能替代真实停止距离验收。
+        braking_mm = (self.home_cruise / 60) ** 2 / (2 * self.cfg.accel) * self.cfg.mm_rev
+        guard_mm = self.home_cruise * self.cfg.mm_rev / 300 + braking_mm + self.cfg.coordinate_tolerance
+        guard_counts = math.ceil(guard_mm * self.cfg.counts / self.cfg.mm_rev)
+        requested = (self.home_approach if
+                     self.position <= self.cfg.zones.down_switch + guard_counts else self.home_cruise)
+        rpm = min(requested, self._speed_cap())
+        self.command_rpm = -rpm
+        self.recover_velocity = -self.cfg.velocity_raw(rpm)
+        self._write(0x60FF, self.recover_velocity, size=4, signed=True)
 
     def _recover_poll(self):
         """恢复下行的周期监督:到限位后清零速度,确认停稳再撤使能.
@@ -509,22 +578,44 @@ class LiftController:
         超时,反向,上限位触发,模式丢失都按故障处理;每拍重申下行速度,
         外部清零(如keyboard_stop)不能悄悄冻结恢复,彻底停止用/lift/stop.
         """
+        if self.home_active:
+            self._check_escape_interlock()
+            if abs(self.velocity) > self.cfg.velocity_raw(self.home_cruise * 1.25 + 1):
+                raise LiftError('Home feedback speed exceeds requested envelope.')
+            if self.position > self.home_lowest + self._tolerance_counts():
+                raise LiftError('Home reversed away from the lower limit.')
+            self.home_lowest = min(self.home_lowest, self.position)
         if self.sdo.read(0x6061, size=1, signed=True) != 3:
             raise LiftError('Recovery lost profile velocity mode.')
         lower, upper = self._limits()
         if upper:
             raise LiftError('Upper limit active during recovery descent; inspect wiring/sensor.')
+        if not lower and self.recover_halt_started is not None:
+            raise LiftError('Lower limit released during recovery stopping; inspect before retry.')
+        if self.home_active:
+            tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
+            if lower and abs(self.position - self.cfg.zones.lower) > tolerance:
+                raise LiftError('Lower switch triggered away from confirmed lower reference.')
+            if self.position < self.home_progress_position - 100:
+                self.home_progress_position, self.home_progress_time = self.position, time.monotonic()
+            elif not lower and time.monotonic() - self.home_progress_time > 5:
+                raise LiftError('Home stalled without downward progress for 5 seconds.')
         if ((self.position - self.recover_start) * self.cfg.direction
                 > self._tolerance_counts()):
             raise LiftError('Recovery moved away from the lower limit; aborting.')
         if not lower:
             if time.monotonic() > self.recover_deadline:
                 raise LiftError('Lower limit not reached within recovery timeout.')
-            self._write(0x60FF, self.recover_velocity, size=4, signed=True)
+            if self.home_active:
+                self._set_home_speed()
+            else:
+                self._write(0x60FF, self.recover_velocity, size=4, signed=True)
             return
         self._write(0x60FF, 0, size=4, signed=True)
+        if self.recover_halt_started is None:
+            self.recover_halt_started = time.monotonic()
         if abs(self.velocity) > self.cfg.velocity_raw(1):
-            if time.monotonic() > self.recover_deadline + 2:
+            if time.monotonic() > self.recover_halt_started + 2:
                 raise LiftError('Recovery stop did not reach standstill within 2 seconds.')
             return
         self._write(0x6040, 0x0007)
@@ -534,6 +625,8 @@ class LiftController:
         # 进程存活期间guard帧继续流动;撤防100C会让重新使能后的运动被判通信中断.
         self.armed = False
         self.recovering = self.busy = False
+        self.home_active = False
+        self.command_rpm = 0
         self.recover_velocity = 0
         self.last_error = 'Recovery complete at lower limit; call reference_here to establish reference.'
 
@@ -944,6 +1037,7 @@ class LiftController:
             self.command_rpm = 0
             self.position_rpm = 0
             self.recovering = False
+            self.home_active = False
             self.recover_velocity = 0
             self.upper_escape_phase = ''
             confirmed = False

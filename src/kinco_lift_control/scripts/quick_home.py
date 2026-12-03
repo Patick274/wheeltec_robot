@@ -1,138 +1,93 @@
 #!/usr/bin/env python3
-"""快速复位: 悬空卡死时直连CAN把柱子收回下限位(仿nudge_up.py, 2026-12-02事故后固化为工具).
+"""收回客户端:只调用正式lift节点,不打开CAN、不自动复位或确认坐标.
 
-用法: roslaunch quick_home.launch  (launch内只含本节点, 不含lift节点)
-前提: /lift节点没在跑(start_all在跑就先Ctrl+C), 否则双主站抢SDO.
-过程: 巡航1000rpm(与键盘上升同速)到减速区(默认100mm, 读keyboard_down_slow_counts),
-      末段100rpm压到下限位开关, 触发即零速+撤使能, 自动退出.
-      50ms轮询位置与双限位; 带卡死/超时/反向保护; 异常/Ctrl+C都在finally里清零速度.
-完成后: 启动start_all, 键盘窗口 c -> 空格 恢复正常.
+先运行底盘+lift且关闭键盘客户端,人工核实保留帧。客户端中断/反馈断更尽力调用stop。
 """
-import os
-import sys
+import json
+import threading
 import time
 
-source = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'src')
-if os.path.isdir(source):
-    sys.path.insert(0, source)
-import rosnode
 import rospy
-from kinco_lift.canopen import SocketCan, SdoClient
-
-RAW_PER_RPM = 17895.69  # 0x60FF原始值/rpm, 与nudge_up的RPM100_RAW=1789569一致(12-02实测验证)
-ACCEL_RAW = 107374      # acceleration_raw(100), 与nudge_up一致
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
 
 
-def wait_word(sdo, pred, label, timeout=3.0):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        w = sdo.read(0x6041, size=2)
-        if pred(w):
-            return w
-        time.sleep(0.05)
-    raise RuntimeError('statusword wait timeout: ' + label)
+class HomeClient:
+    def __init__(self):
+        self.ns = rospy.get_param('~lift_namespace', '/lift').rstrip('/')
+        self.lock = threading.Lock()
+        self.status, self.status_time = {}, None
+        self.sub = rospy.Subscriber(self.ns + '/status', String, self.status_cb, queue_size=1)
+        self.home = rospy.ServiceProxy(self.ns + '/home_to_lower_limit', Trigger)
+        self.stop = rospy.ServiceProxy(self.ns + '/stop', Trigger)
 
-
-def main():
-    rospy.init_node('quick_home', anonymous=True)
-    can_if = rospy.get_param('~can_interface', 'can0')
-    node_id = int(rospy.get_param('~node_id', 1))
-    cruise_rpm = float(rospy.get_param('~cruise_rpm', 1000))
-    approach_rpm = float(rospy.get_param('~approach_rpm', 100))
-    counts_per_rev = int(rospy.get_param('~encoder_counts_per_rev', 65536))
-    mm_rev = float(rospy.get_param('~mm_per_motor_rev', 2.25))
-    lower_ref = int(rospy.get_param('~keyboard_lower_position_counts', 54908))
-    slow_ref = int(rospy.get_param('~keyboard_down_slow_counts', 2967309))
-    if not 1 <= approach_rpm <= 100 or not approach_rpm < cruise_rpm <= 1000:
-        rospy.logfatal('bad speeds: approach 1..100 and approach < cruise <= 1000')
-        return 1
-    counts_mm = counts_per_rev / mm_rev
-    if not lower_ref < slow_ref or (slow_ref - lower_ref) / counts_mm < 20:
-        rospy.logfatal('slow zone too small; check keyboard_*_counts params')
-        return 1
-    if '/lift' in (rosnode.get_node_names() or []):
-        rospy.logfatal('/lift node is running; Ctrl+C start_all first to avoid SDO conflict.')
-        return 1
-
-    transport = SocketCan(can_if)
-    sdo = SdoClient(transport, node_id)
-    cruise_raw = int(round(cruise_rpm * RAW_PER_RPM))
-    approach_raw = int(round(approach_rpm * RAW_PER_RPM))
-    t0 = time.monotonic()
-    triggered = None
-    try:
-        pos = sdo.read(0x6063, signed=True)
-        inp = sdo.read(0x60FD)
-        print('init: pos=%d inputs=0x%X (%.1fmm above lower ref)' % (pos, inp, (pos - lower_ref) / counts_mm), flush=True)
-        if inp & 1:
-            print('already on lower switch; nothing to do.', flush=True)
-            return 0
-        if inp & 2:
-            print('ABORT: upper switch active, inspect wiring!', flush=True)
-            return 1
-        if pos <= lower_ref:
-            print('ABORT: position at/below lower ref but switch not active; check wiring/sensor.', flush=True)
-            return 1
-        sdo.write(0x6040, 0x0006, size=2)
-        wait_word(sdo, lambda w: w & 0x6F == 0x21, 'ready')
-        sdo.write(0x60FF, 0, size=4, signed=True)
-        sdo.write(0x6060, 3, size=1, signed=True)
-        sdo.write(0x6083, ACCEL_RAW, size=4)
-        sdo.write(0x6040, 0x0007, size=2)
-        wait_word(sdo, lambda w: w & 0x6F == 0x23, 'switched-on')
-        sdo.write(0x6040, 0x000F, size=2)
-        wait_word(sdo, lambda w: w & 0x6F == 0x27, 'enabled')
-        est_mm = (pos - lower_ref) / counts_mm
-        print('enabled; descending %.0fmm: %.0frpm cruise, %.0frpm below %.0fmm.'
-              % (est_mm, cruise_rpm, approach_rpm, (slow_ref - lower_ref) / counts_mm), flush=True)
-        timeout = est_mm / (approach_rpm * mm_rev / 60) + 90  # 全慢速耗时+余量
-        sdo.write(0x60FF, -cruise_raw, size=4, signed=True)
-        phase, last_pos, last_move = 1, pos, time.monotonic()
-        while True:
-            if time.monotonic() - t0 > timeout:
-                print('SAFETY: overall timeout %.0fs, stopping.' % timeout, flush=True)
-                break
-            pos = sdo.read(0x6063, signed=True)
-            inp = sdo.read(0x60FD)
-            if inp & 1:
-                triggered = pos
-                print('LOWER LIMIT triggered at pos=%d' % pos, flush=True)
-                break
-            if inp & 2:
-                print('ABORT: upper limit during descent, wiring?', flush=True)
-                break
-            if pos < last_pos - 100:
-                last_pos, last_move = pos, time.monotonic()
-            elif time.monotonic() - last_move > 5:
-                print('STALL: no progress 5s pos=%d, stopping.' % pos, flush=True)
-                break
-            if phase == 1 and pos <= slow_ref:
-                sdo.write(0x60FF, -approach_raw, size=4, signed=True)
-                phase = 2
-                print('final approach: %.0frpm from pos=%d' % (approach_rpm, pos), flush=True)
-            time.sleep(0.05)
-        sdo.write(0x60FF, 0, size=4, signed=True)
-        time.sleep(0.6)
-        settle = sdo.read(0x6063, signed=True)
-        inp = sdo.read(0x60FD)
-        print('settle=%d inputs=0x%X lower=%s elapsed=%.0fs'
-              % (settle, inp, bool(inp & 1), time.monotonic() - t0), flush=True)
-        sdo.write(0x6040, 0x0007, size=2)
-        wait_word(sdo, lambda w: w & 0x6F == 0x23, 'switched-on-2')
-        sdo.write(0x6040, 0x0006, size=2)
-        wait_word(sdo, lambda w: w & 0x6F == 0x21, 'ready-2')
-        print('disabled cleanly.', flush=True)
-        return 0 if triggered is not None else 1
-    finally:
+    def status_cb(self, msg):
         try:
-            sdo.write(0x60FF, 0, size=4, signed=True)
-        except Exception:
+            state = json.loads(msg.data)
+            if not isinstance(state, dict):
+                return
+            with self.lock:
+                self.status, self.status_time = state, time.monotonic()
+        except (ValueError, TypeError):
             pass
-        transport.close()
+
+    def snapshot(self):
+        with self.lock:
+            if self.status_time is None or time.monotonic() - self.status_time > 0.75:
+                raise RuntimeError('No fresh /lift/status; inspect the running lift node.')
+            state, stamp = dict(self.status), self.status_time
+        if (not state.get('connected') or state.get('error_status') or
+                state.get('error_status2') or state.get('stop_latched') or state.get('upper_limit')):
+            raise RuntimeError('Lift feedback reports a fault, stop latch or upper limit.')
+        return state, stamp
+
+    def run(self):
+        attempted = complete = False
+        try:
+            rospy.wait_for_service(self.ns + '/home_to_lower_limit', timeout=3)
+            deadline = time.monotonic() + 3
+            while self.status_time is None and not rospy.is_shutdown() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if rospy.is_shutdown():
+                return 1
+            state, _ = self.snapshot()
+            if state.get('enabled') or state.get('busy') or not state.get('frame_confirmed'):
+                raise RuntimeError('Home requires a disabled, idle axis and an explicitly confirmed retained frame.')
+            started = time.monotonic()
+            attempted = True
+            result = self.home()
+            if not result.success:
+                attempted = False
+                rospy.logerr('Home rejected: %s', result.message)
+                return 1
+            rospy.loginfo('Home accepted; waiting for fresh lower-limit and standstill feedback.')
+            while not rospy.is_shutdown() and time.monotonic() - started < 1810:
+                state, stamp = self.snapshot()
+                if stamp > started:
+                    if not state.get('busy') and not state.get('enabled') and state.get('lower_limit'):
+                        complete = True
+                        rospy.loginfo('Home complete: lower limit active, stopped and disabled.')
+                        return 0
+                    if not state.get('recovering'):
+                        raise RuntimeError('Home interrupted or did not enter recovery; inspect /lift/status.')
+                time.sleep(0.05)
+            raise RuntimeError('Home client shutdown/timeout; requesting stop.')
+        except (rospy.ROSException, rospy.ServiceException, RuntimeError, ValueError) as exc:
+            rospy.logerr('Home failed: %s', exc)
+            return 1
+        finally:
+            if attempted and not complete:
+                try:
+                    result = self.stop()
+                    if not result.success:
+                        rospy.logerr('Stop rejected; verify standstill and use physical stop if needed.')
+                except (rospy.ROSException, rospy.ServiceException):
+                    rospy.logerr('Stop service unavailable; inspect drive supervision/physical stop.')
 
 
 if __name__ == '__main__':
+    rospy.init_node('quick_home', anonymous=True)
     try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        sys.exit(130)
+        raise SystemExit(HomeClient().run())
+    except (KeyboardInterrupt, rospy.ROSInterruptException):
+        raise SystemExit(130)

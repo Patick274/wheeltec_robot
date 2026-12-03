@@ -1,6 +1,9 @@
 # ============================================================
 # all_control_command 说明
 # ============================================================
+# 2026-12-03审查更新: 实物默认门禁关闭。收回必须由正式lift节点监督,
+# 先start_all.launch keyboard:=false, 确认门禁/限位/保留帧后再quick_home。
+# 最新问题与验收边界见 kinco_lift_control/docs/PROGRESS_20261203.md。
 
 # ---------- 这个目录是干什么的 ----------
 # 把"小车控制相关"的 launch 文件集中拷贝到 launch/ 下,
@@ -17,22 +20,24 @@
 #         升降: 方向键升降 | c确认坐标 -> 空格使能(必须先c后空格!) | ESC停
 #         底盘: u i o/j k l/m , .移动 | k停 | 1/2调速 | 未映射键=双停
 #     用法: roslaunch start_all.launch  或任意终端 start_robot (alias)
-#     前提: can0已UP; 无旧roscore在跑(防节点重名互踢/孤儿master)
+#     前提: can0已UP; 无重复底盘/lift节点。可复用正常master,不要求杀掉已有roscore。
 #     特点: lift节点required=true, CAN打不开时整个launch立即退出(fail-fast),
 #           此时先执行: sudo ip link set can0 type can bitrate 500000 restart-ms 0
 #                      sudo ip link set can0 up
-#     验证: rostopic hz /lift/status 有持续数据 = 一切正常
+#     验证: /lift/status有持续数据仅说明状态在发布,还需核对connected/错误/限位/坐标。
 #     旧分体键盘仍可用: rosrun kinco_lift_control lift_keyboard.py
 #                    + roslaunch wheeltec_robot_rc keyboard_teleop.launch
-# quick_home.launch              ★ 快速复位: 悬空卡死一条命令收回下限位(12-02事故后新增)
-#     场景: 柱子悬空且键盘无法使能(坐标确认丢失/会话重启死锁), 或任何
-#           需要无条件收回下限位的场合. 直连CAN, 不经过lift节点.
-#     用法: 先Ctrl+C关掉start_all(/lift必须在停, 否则抢SDO), 再
-#           roslaunch quick_home.launch  (完成后自动退出)
-#     过程: 1000rpm巡航(与键盘上升同速) -> 约100mm减速区 ->
-#           100rpm压到下限位开关即停. 调速: cruise_rpm:=600 approach_rpm:=80
-#     保护: 50ms轮询双限位/卡死5s停/超时停/异常清零速度
-#     完成后: 启动start_all, 键盘 c -> 空格 恢复
+# quick_home.launch              ★ 受监督收回客户端(12-03替换直连CAN旧版)
+#     先启动: roslaunch start_all.launch keyboard:=false
+#     保留底盘真实反馈和lift节点,不运行其他键盘/KS3/直连CAN控制客户端。
+#     现场闭环上下限位并显式开放门禁;确认编码器帧连续有效,调用
+#       rosservice call /lift/reference_from_frame "{}"
+#     如果已在下限位,改用reference_here;未知坐标不可强制重锚。
+#     再执行: roslaunch quick_home.launch
+#     默认全程100rpm,由lift节点的home_cruise_rpm/home_approach_rpm控制速度。
+#     继承正式节点互锁和节点保护;需要下限位、停稳且撤使能反馈才报告完成。
+#     中断/断更时尽力调用/lift/stop;停止请求仍须以实际反馈确认。
+#     完成后人工reference_here物理对零,再恢复键盘;不自动使能或续跑。
 # turn_on_wheeltec_robot.launch  ★ 底盘总启动(最先开)
 #     底盘串口节点 + twist_mux 速度仲裁 + TF/URDF + robot_pose_ekf
 #     参数: navigation:=true 时同时开导航; local_planner:=teb/dwa(默认 teb)
@@ -115,7 +120,7 @@
 #   start_all.launch                (一键总启动)
 #   quick_home.launch               (快速复位)
 #   合并键盘脚本原件: kinco_lift_control/scripts/combined_keyboard.py
-#   快速复位脚本原件: kinco_lift_control/scripts/quick_home.py
+#   受监督收回客户端: kinco_lift_control/scripts/quick_home.py(不直接打开CAN)
 #   按键解析原件:     kinco_lift_control/src/kinco_lift/teleop.py
 # 2026-09-03 拷贝时已包含: local_planner 三级透传,cartographer 组建图,
 # navigation.launch 的 default→value 修复.

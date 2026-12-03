@@ -9,6 +9,22 @@ import unittest
 BASE = pathlib.Path(__file__).resolve().parents[2] / 'turn_on_wheeltec_robot'
 
 
+def run_compiler_process(args, **kwargs):
+    """保持编译器运行库路径并抑制Windows加载错误弹窗;失败仍明确报错."""
+    previous_mode = None
+    if os.name == 'nt':
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.SetErrorMode.argtypes = [ctypes.c_uint]
+        kernel.SetErrorMode.restype = ctypes.c_uint
+        previous_mode = kernel.SetErrorMode(0x8003)
+    try:
+        return subprocess.run(args, timeout=20, **kwargs)
+    finally:
+        if previous_mode is not None:
+            kernel.SetErrorMode(previous_mode)
+
+
 class ChassisGateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -18,15 +34,18 @@ class ChassisGateTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(dir=os.environ.get('KINCO_TEST_TMPDIR'))
         cls.addClassCleanup(cls.temp.cleanup)
         cls.binary = str(pathlib.Path(cls.temp.name) / 'lift_gate_test.exe')
+        cls.process_env = os.environ.copy()
+        cls.process_env['PATH'] = str(pathlib.Path(compiler).parent) + os.pathsep + cls.process_env.get('PATH', '')
         # MinGW on Windows cannot reliably open non-ASCII absolute source paths.
-        result = subprocess.run([compiler, '-std=c++11', '-Wall', '-Wextra', '-Werror',
+        result = run_compiler_process([compiler, '-std=c++11', '-Wall', '-Wextra', '-Werror',
                                  '-I', '../include', 'lift_motion_gate_test.cpp', '-o', cls.binary],
-                                cwd=BASE / 'test', capture_output=True, text=True)
+                                cwd=BASE / 'test', capture_output=True, text=True, env=cls.process_env)
         if result.returncode:
-            raise RuntimeError(result.stdout + result.stderr)
+            raise RuntimeError('C++ compilation failed (exit={}):\n{}{}'.format(
+                result.returncode, result.stdout, result.stderr))
 
     def run_case(self, name):
-        result = subprocess.run([self.binary, name], capture_output=True, text=True, timeout=5)
+        result = run_compiler_process([self.binary, name], capture_output=True, text=True, env=self.process_env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wait_for_permit(self): self.run_case('wait_for_permit')

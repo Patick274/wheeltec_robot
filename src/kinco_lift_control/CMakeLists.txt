@@ -7,6 +7,7 @@ add_service_files(FILES MoveLift.srv JogLift.srv MoveTopHeight.srv)
 generate_messages()
 catkin_package(CATKIN_DEPENDS message_runtime rospy std_msgs std_srvs geometry_msgs nav_msgs)
 catkin_install_python(PROGRAMS scripts/lift_node.py scripts/lift_keyboard.py scripts/probe_drive.py scripts/diagnose_can.py
+  scripts/combined_keyboard.py scripts/quick_home.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch config docs DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 install(FILES README.md explain.yaml DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

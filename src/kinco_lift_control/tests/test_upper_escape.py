@@ -177,13 +177,14 @@ class UpperEscapeTests(unittest.TestCase):
         with self.assertRaisesRegex(LiftError, 'stale'):
             self.axis.poll()
         self.parking = ''
-        self.axis.guard_since = time.monotonic() - 1
-        self.axis.sdo.guard_time = None
-        # 后台guard线程每100ms按last_io门控刷新guard_time;把last_io置陈旧,
-        # 阻止它在断言前抢刷,消除"guard响应确实不再到达"场景的时序竞争.
-        self.axis.sdo.last_io = time.monotonic() - 1
-        with self.assertRaisesRegex(LiftError, 'guard'):
+        # poll本身会更新last_io,不能用陈旧last_io模拟guard响应丢失。
+        # 停止产生新RTR并排空已在途响应,然后模拟本次尚未收到任何有效guard。
+        with patch.object(self.axis.sdo, 'guard', return_value=None):
             self.axis.poll()
+            self.axis.guard_since = time.monotonic() - 1
+            self.axis.sdo.guard_time = None
+            with self.assertRaisesRegex(LiftError, 'guard'):
+                self.axis.poll()
 
     def test_operator_halt_neutral_and_global_stop_never_resume(self):
         self.axis.escape_upper_limit()

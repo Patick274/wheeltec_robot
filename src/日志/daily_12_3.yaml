@@ -1,0 +1,63 @@
+# 工作日志 2026-12-03: 本机审查、受监督收回改造及离线回归
+date: '2026-12-03'
+robot: wheeltec senior + Kinco FD125升降柱
+scope: 当前代码审查、明确问题修复、进度及操作入口更新; 无实机连接和运动。
+基线:
+  提交: 32809837037fad058aa5460bedb62dbecc6b8e8e
+  授权: 用户要求检查问题并提出修改意见, 问题较大时允许接管修改。
+  保留内容: 既有README及12-02日志补记、原点及速度区数值、无关未跟踪文件。
+  未执行: 未连接Jetson、未运行ROS/CAN、未改驱动器参数或原点、未提交推送。
+审查问题与处理:
+  收回绕过监督:
+    问题: 旧quick_home直接打开CAN, 没有复用正式节点完整的底盘互锁及通信监督。
+    修复: quick_home改为ROS服务客户端, 正式lift节点新增home_to_lower_limit, 复用使能握手、参数回读和节点保护。
+  末段高速及错误限位:
+    问题: 旧脚本首次先写巡航速度; 双限位可能被当成已到底; 触发后释放有恢复下行风险。
+    修复: 首条速度按当前位置选择, 提前降速; 双限位及错误位置的下限位拒绝; 停车时信号释放报错而不自动续降。
+  底盘许可:
+    问题: 原base_permission没有排除recovering状态, 收回时仍可能放行底盘。
+    修复: 收回期间禁止底盘许可, 收回过程持续要求底盘已停稳且反馈健康。
+  停车确认:
+    问题: 原停车超时依附整段恢复期限, 下限位提前触发后可能等待过长。
+    修复: 从首次下限位触发时刻起最多2秒确认停稳, 确认后才撤使能; 未停稳不可报告完成。
+  默认门禁:
+    问题: 上限位故障未看到闭环记录, 实物配置却仍延续临时验收的四项true。
+    修复: motion_enabled、commissioning_confirmed、drive_limits_verified、keyboard_control_enabled恢复false。
+    影响: 部署后默认拒绝运动; 现场闭环限位、坐标及支撑条件后才能显式开放。
+  部署登记:
+    修复: CMake登记combined_keyboard.py和quick_home.py; start_all增加keyboard及lift_config参数。
+    边界: 安装空间及Jetson构建尚未本轮实测。
+  测试环境与时序:
+    guard用例: poll会刷新last_io, 原用陈旧last_io模拟失去guard响应不成立; 已停止新RTR并排空在途响应后注入故障, 保留生产超时检查。
+    Windows编译: 为编译器及测试程序子进程补运行库PATH, 限制等待并抑制加载错误弹窗; 未修改系统PATH或安装软件。
+新版收回流程:
+  默认速度: home_cruise_rpm及home_approach_rpm均为100, 高速巡航仍需独立现场验收。
+  前提: 门禁已现场验证并开放、原始坐标帧连续有效且已人工确认、底盘静止、无故障或锁存。
+  启动方式: 保留正式lift和底盘反馈, 使用start_all.launch keyboard:=false, 再运行quick_home.launch客户端。
+  兼容变化: 废弃先停lift再直连CAN的旧流程; quick_home不再接受旧cruise_rpm和approach_rpm参数。
+  监督内容: 模式、帧与精度、位置/线速度上限、双限位、反向、5秒无进展、任务超时、触发后停车确认。
+  客户端: 受理回执不等于完成; 等待新鲜反馈显示下限位有效、busy为false及enabled为false; 中断或断更时尽力调用stop。
+  边界: 客户端SIGKILL或断电不能保证清理执行; 软件监督不能替代机械保持与实际停止验证。
+离线验证:
+  环境: Windows, Python 3.12.14, 内存CAN及ROS桩, 不连接真实设备。
+  方法: 关键新增行为先复现失败再修复, 最后执行完整既有测试集。
+  新增用例: 21
+  全量执行: 232
+  通过: 231
+  跳过: 1
+  失败: 0
+  错误: 0
+  耗时秒: 25.356
+  跳过原因: SIGKILL为POSIX专属, Windows跳过; Linux仍需验证。
+  C++互锁: 实际编译和执行通过, 不是跳过或Python等价替代。
+  输出: src/kinco_lift_control/docs/validation_20261203.log
+仍需现场闭环:
+  - 上限位输入映射、公共端、传感器输出和线缆接头逐段验证; 灯变化不能证明信号已到驱动器。
+  - 位置模式慢速需同次采集profile_rpm、base_speed_limit_rpm、底盘请求/保持、位置及6081/6083/6084读回; 不直接取消限速。
+  - 当前任务速度只降不升、底盘未停稳及端区限速能解释部分慢速, 但尚无现场数据证明此次具体原因。
+  - 新帧上端及减速阈值、全行程、高速收回、温升工作制、USB掉线及高位保持仍未本轮实测。
+  - 保留12-02用户决定的预算仅显示策略; I2t不能代替机械、电缆和电机的完整工作制验收。
+交付:
+  进度: src/kinco_lift_control/docs/PROGRESS_20261203.md
+  操作入口: src/all_control_command/explain.yaml及kinco_lift_control/README.md已更新。
+  状态: 本机工作区待审阅修改, 未部署、提交或推送。

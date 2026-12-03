@@ -89,6 +89,7 @@ class LiftNode:
             rospy.Service('~reference_here', Trigger, self.reference),
             rospy.Service('~reference_from_frame', Trigger, self.reference_from_frame),
             rospy.Service('~recover_to_lower_limit', Trigger, self.recover_to_lower_limit),
+            rospy.Service('~home_to_lower_limit', Trigger, self.home_to_lower_limit),
             rospy.Service('~escape_upper_limit', Trigger, self.escape_upper_limit),
             rospy.Service('~move', MoveLift, self.move),
             rospy.Service('~jog', JogLift, self.jog),
@@ -161,6 +162,7 @@ class LiftNode:
                       and time.monotonic() - self.base_request_time <= 0.3)
         requested_rpm = abs(status['commanded_rpm']) if self.axis.control_mode == 3 else status['profile_rpm']
         return bool((self.base_motion_requested or auto_fresh) and not status.get('upper_escape_phase')
+                    and not status.get('recovering')
                     and status['connected'] and not status['error_status']
                     and not status['error_status2'] and not status['stop_latched']
                     and not self.parking.health_reason()
@@ -222,6 +224,11 @@ class LiftNode:
     def reference_from_frame(self, req):
         """Trigger:高位受困应急锚点;帧完好核验后参考锚到zones.lower,到家后必须物理对零."""
         return TriggerResponse(*self._run(self.axis.reference_from_frame))
+
+    def home_to_lower_limit(self, req):
+        return TriggerResponse(*self._run(lambda: self.axis.home_to_lower_limit(
+            rospy.get_param('~home_cruise_rpm', 100),
+            rospy.get_param('~home_approach_rpm', 100))))
 
     def escape_upper_limit(self, req):
         """Trigger:受监督下行释放上限位;完成后保持使能,不自动建参考."""

@@ -1,20 +1,17 @@
 <launch>
-  <!-- 相机链路一键启动: usb_cam_node(1080p) + fisheye_rectify(去畸变) -->
+  <!-- 相机链路一键启动: fisheye_cam(8MP采集+去畸变一体, ~10fps) + TF -->
   <!-- 用法: roslaunch usb_cam wheeltec_cam.launch -->
-  <!-- 显示: rosrun rviz rviz -d $(find usb_cam)/rviz/wheeltec_cam.rviz -->
-  <node name="usb_cam" pkg="usb_cam" type="usb_cam_node" output="screen">
-    <param name="video_device" value="/dev/wheeltec_camera" />
-    <param name="image_width" value="1920" />
-    <param name="image_height" value="1080" />
-    <param name="pixel_format" value="mjpeg" />
-    <param name="camera_frame_id" value="usb_cam" />
-    <param name="io_method" value="mmap"/>
-  </node>
-  <node name="usb_cam_tf" pkg="tf2_ros" type="static_transform_publisher" args="0 0 0 0 0 0 1 map usb_cam"/>
-  <node name="fisheye_rectify" pkg="usb_cam" type="fisheye_rectify.py" output="screen" ns="usb_cam">
+  <!-- 显示: rosrun rviz rviz -d $(rospack find usb_cam)/rviz/wheeltec_cam.rviz -->
+  <node name="fisheye_cam" pkg="usb_cam" type="fisheye_cam.py" output="screen" ns="usb_cam">
+    <param name="device" value="/dev/wheeltec_camera" />
+    <param name="width" value="3264" />
+    <param name="height" value="2448" />
     <param name="calib_file" value="$(find usb_cam)/config/fisheye_cam.yaml" />
     <param name="out_width" value="1024" />
     <param name="out_height" value="768" />
     <param name="fov_deg" value="110.0" />
+    <param name="publish_raw" value="true" />
+    <param name="raw_width" value="960" />
   </node>
+  <node name="usb_cam_tf" pkg="tf2_ros" type="static_transform_publisher" args="0 0 0 0 0 0 1 map usb_cam"/>
 </launch>

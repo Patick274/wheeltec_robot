@@ -80,14 +80,17 @@
 #          "roscore cannot run as another roscore/master is already running"——
 #          这是正常提示不是故障, 直接跳过):
 #            nohup roscore &
-#   步骤1: 相机链路一键启动(usb_cam_node 1080p采集 + fisheye_rectify去畸变
-#          + TF发布 map→usb_cam):
+#   步骤1: 相机链路一键启动(fisheye_cam 8MP采集+去畸变一体 + TF map→usb_cam):
 #            roslaunch usb_cam wheeltec_cam.launch
-#          输出话题: /usb_cam/image_raw (1920x1080, ~12.5fps)
-#                    /usb_cam/image_rect (1600x1200去畸变, ~13fps)
+#          输出话题: /usb_cam/image_rect (1024x768去畸变, ~15.6fps)
+#                    /usb_cam/image_raw  (960x720对比小图, ~17.8fps)
+#          架构: fisheye_cam(cv2.VideoCapture采集+remap一体, 生产者-消费者
+#                双线程) 替代 usb_cam_node——后者 ffmpeg软解+24MB/帧raw
+#                序列化是瓶颈, 8MP实测仅~2.2fps; 新节点双线程重叠采集/处理,
+#                raw降采样960w发布避免24MB/帧传输阻塞. usb_cam.cpp的
+#                av_log压制改动仅对旧usb_cam_node路径有意义.
 #          注意: 链路后台已有时禁止重复 launch——V4L2设备独占, 第二个
-#                usb_cam_node 必报 VIDIOC_S_FMT Device busy 后死去.
-#                要重启链路先停旧的: rosnode kill /usb_cam 或直接
+#                实例必报 VIDIOC_S_FMT/Device busy 后死去. 要重启先停旧的:
 #                Ctrl+C 停前台 launch(级联 SIGTERM 正常清理).
 #   步骤2: rviz 双面板显示(左Image原始/右Rectified矫正), 本机屏幕:
 #            rosrun rviz rviz -d $(rospack find usb_cam)/rviz/wheeltec_cam.rviz
@@ -113,25 +116,26 @@
 #   建议:   标定用图用回8MP高分辨率采集(角点精度好), rectify节点有
 #           分辨率自动换算, 不用改配置
 
-# # ---------- 去畸变节点参数 ----------
+# # ---------- 节点参数(fisheye_cam) ----------
 # rectify参数:
-#   calib_file: 标定yaml路径(默认config/fisheye_cam.yaml)
-#   out_width/out_height: 输出尺寸(默认1600x1200)
+#   device: 设备路径(默认/dev/wheeltec_camera)
+#   width/height: 采集分辨率(默认3264x2448=8MP; 改1920x1080可更高帧率)
+#   out_width/out_height: rect输出尺寸(默认1024x768, 8MP下采样画质佳)
 #   fov_deg: 输出针孔视野角(默认110°; 越小视野越窄, 90°可选;
 #            180°鱼眼映射针孔平面边缘物理拉伸不可避免, 这是限视野的原因)
+#   publish_raw/raw_width: raw对比图开关(默认开)与宽度(默认960, 0=原生8MP)
+#   calib_file: 标定yaml(默认config/fisheye_cam.yaml, K自动按采集分辨率缩放)
 
 # # ---------- 常见问题(鱼眼相机) ----------
 # 常见问题:
-#   - 帧率低(体感~3fps): 8MP分辨率usb_cam软解码MJPG单核85%CPU所致,
-#     已降1080p解决(实测12.5fps); rostopic hz/逐帧wait_for_message测量
-#     会偏低(订阅者重建开销), 测帧率用持久订阅
-#   - VIDIOC_S_FMT Device busy: 重复launch撞设备(V4L2独占), 见运行步骤1注意
-#   - 屏幕刷 swscaler "yuv422p to rgb24" 警告: 无害(ffmpeg软解MJPG的
-#     正常像素格式转换), 已改源码压制——usb_cam.cpp init_mjpeg_decoder
-#     加 av_log_set_level(AV_LOG_ERROR), catkin_make --pkg usb_cam 编译生效,
-#     重启launch后屏幕干净(启动信息/真实错误照常显示)
+#   - 帧率低: 旧usb_cam_node软解码瓶颈, 8MP仅~2.2fps——已替换为fisheye_cam
+#     一体节点(cv2采集+双线程), 8MP实测 rect 15.6fps / raw小图 17.8fps;
+#     rostopic hz/逐帧wait_for_message测量会偏低(订阅者重建开销), 用持久订阅
+#   - VIDIOC_S_FMT/Device busy: 重复launch撞设备(V4L2独占), 见运行步骤1注意
+#   - 屏幕刷 swscaler "yuv422p to rgb24" 警告: 仅旧usb_cam_node路径出现,
+#     usb_cam.cpp已加 av_log_set_level(AV_LOG_ERROR)压制; 新fisheye_cam不产生
 #   - rviz Camera面板空白: 缺TF所致, launch已内置 map→usb_cam 静态TF,
 #     Fixed Frame选map即可; Image面板不需要TF
-#   - 画面倒置: 相机物理倒装, 图像里文字是反的; 拼接前需统一翻转, 未处理
+#   - 画面倒置/文字镜像: 相机物理倒装, 拼接前需统一翻转(cv2.flip)或机械转正, 未处理
 #   - 多相机全景(计划): 横装180°FOV, 2颗背对背可行(拼接缝在画质最差区),
 #     3颗120°间隔推荐(重叠60°融合平滑); 安装对齐(同高+光轴共面)最关键

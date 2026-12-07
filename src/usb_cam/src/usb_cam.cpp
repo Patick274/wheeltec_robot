@@ -366,6 +366,7 @@ UsbCam::~UsbCam()
 int UsbCam::init_mjpeg_decoder(int image_width, int image_height)
 {
   avcodec_register_all();
+  av_log_set_level(AV_LOG_ERROR);
 
   avcodec_ = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
   if (!avcodec_)

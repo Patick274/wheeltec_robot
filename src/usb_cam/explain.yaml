@@ -60,3 +60,78 @@
 #     检查 /camera/rgb/image_raw/compressed 是否有数据
 #   - numpy 报错: 见上面 app_read.py 的旧接口问题
 #   - 不要取消注释 launch 里的 usb_cam_node 段,会和 Astra 相机冲突
+
+# # ============================================================
+# # 鱼眼相机链路 (2026-12-07 新增, S-YUE 8MP USB 免驱相机)
+# # ============================================================
+
+# # ---------- 硬件与绑定 ----------
+# 鱼眼相机:
+#   型号:   S-YUE 8MP USB Camera (VID:PID=0bda:5075, UVC免驱, 鱼眼~180°等距投影)
+#   绑定:   /dev/wheeltec_camera (udev规则 /etc/udev/rules.d/99-wheeltec_camera.rules,
+#           按序列号+index0绑定采集节点, 换USB口不受影响, 拔插/重启自动重建)
+#   注意:   序列号200901010001疑似厂商默认值, 同款多机可能撞号——
+#           多相机方案需改按USB物理端口拓扑绑定(ID_PATH), 每机固定插固定口
+
+# # ---------- 运行步骤 ----------
+# 运行步骤:
+#   步骤0: roscore 常驻(开机后只需一次, 终端内启动会因终端关闭而杀 master
+#          产生孤儿节点; 已常驻时重复运行 roscore 会报
+#          "roscore cannot run as another roscore/master is already running"——
+#          这是正常提示不是故障, 直接跳过):
+#            nohup roscore &
+#   步骤1: 相机链路一键启动(usb_cam_node 1080p采集 + fisheye_rectify去畸变
+#          + TF发布 map→usb_cam):
+#            roslaunch usb_cam wheeltec_cam.launch
+#          输出话题: /usb_cam/image_raw (1920x1080, ~12.5fps)
+#                    /usb_cam/image_rect (1600x1200去畸变, ~13fps)
+#          注意: 链路后台已有时禁止重复 launch——V4L2设备独占, 第二个
+#                usb_cam_node 必报 VIDIOC_S_FMT Device busy 后死去.
+#                要重启链路先停旧的: rosnode kill /usb_cam 或直接
+#                Ctrl+C 停前台 launch(级联 SIGTERM 正常清理).
+#   步骤2: rviz 双面板显示(左Image原始/右Rectified矫正), 本机屏幕:
+#            rosrun rviz rviz -d $(rospack find usb_cam)/rviz/wheeltec_cam.rviz
+#          注意: shell 里必须用 rospack find; $(find usb_cam) 是 launch 占位符
+#                语法, 在终端直接跑会被当 GNU find 命令报错, rviz 空配置启动.
+#          想用 Camera 3D面板: Fixed Frame 选 map, Add→Camera,
+#            Image Topic 选 /usb_cam/image_raw 即可(launch已内置TF);
+#            没有TF时Camera空白——Camera是3D投影必须TF, Image是2D纯显示不需要.
+#   快速预览(无ROS, OpenCV弹窗, 脚本在/tmp/show_camera.py):
+#     python3 /tmp/show_camera.py  # 窗口里按 q 退出
+
+# # ---------- 标定步骤(替换近似参数) ----------
+# 标定步骤:
+#   现状:   config/fisheye_cam.yaml 是近似等距参数(fx=fy=779, D=0),
+#           画面已可用但主点有偏差(画面偏左上)
+#   步骤1: 打印 9x6 棋盘格(内角点)
+#   步骤2: 采集: rosrun usb_cam calibrate_capture.py
+#          空格存帧(15-30张, 覆盖中心+四角+四边, 每张倾斜旋转不同), q退出,
+#          图存 ~/camera_calib_images/
+#   步骤3: 标定: rosrun usb_cam calibrate_fisheye.py
+#          输出重投影误差(合格<1.5px)并自动写回 config/fisheye_cam.yaml,
+#          重启 wheeltec_cam.launch 生效
+#   建议:   标定用图用回8MP高分辨率采集(角点精度好), rectify节点有
+#           分辨率自动换算, 不用改配置
+
+# # ---------- 去畸变节点参数 ----------
+# rectify参数:
+#   calib_file: 标定yaml路径(默认config/fisheye_cam.yaml)
+#   out_width/out_height: 输出尺寸(默认1600x1200)
+#   fov_deg: 输出针孔视野角(默认110°; 越小视野越窄, 90°可选;
+#            180°鱼眼映射针孔平面边缘物理拉伸不可避免, 这是限视野的原因)
+
+# # ---------- 常见问题(鱼眼相机) ----------
+# 常见问题:
+#   - 帧率低(体感~3fps): 8MP分辨率usb_cam软解码MJPG单核85%CPU所致,
+#     已降1080p解决(实测12.5fps); rostopic hz/逐帧wait_for_message测量
+#     会偏低(订阅者重建开销), 测帧率用持久订阅
+#   - VIDIOC_S_FMT Device busy: 重复launch撞设备(V4L2独占), 见运行步骤1注意
+#   - 屏幕刷 swscaler "yuv422p to rgb24" 警告: 无害(ffmpeg软解MJPG的
+#     正常像素格式转换), 已改源码压制——usb_cam.cpp init_mjpeg_decoder
+#     加 av_log_set_level(AV_LOG_ERROR), catkin_make --pkg usb_cam 编译生效,
+#     重启launch后屏幕干净(启动信息/真实错误照常显示)
+#   - rviz Camera面板空白: 缺TF所致, launch已内置 map→usb_cam 静态TF,
+#     Fixed Frame选map即可; Image面板不需要TF
+#   - 画面倒置: 相机物理倒装, 图像里文字是反的; 拼接前需统一翻转, 未处理
+#   - 多相机全景(计划): 横装180°FOV, 2颗背对背可行(拼接缝在画质最差区),
+#     3颗120°间隔推荐(重叠60°融合平滑); 安装对齐(同高+光轴共面)最关键

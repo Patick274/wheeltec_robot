@@ -65,7 +65,7 @@ class FisheyeRectify:
             self._build_maps(w, h)
             self.frame_size = (w, h)
             rospy.loginfo('maps built for input %dx%d', w, h)
-        rect = cv2.remap(img, self.map1, self.map2, cv2.INTER_LINEAR,
+        rect = cv2.remap(img, self.map1, self.map2, cv2.INTER_CUBIC,
                          borderMode=cv2.BORDER_CONSTANT)
         out = self.bridge.cv2_to_imgmsg(rect, encoding='bgr8')
         out.header = msg.header

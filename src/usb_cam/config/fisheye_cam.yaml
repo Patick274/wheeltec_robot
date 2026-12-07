@@ -1,0 +1,9 @@
+# 近似参数: 等距投影模型, FOV≈180°
+# 估算: 圆直径≈2448(垂直满幅) → 半径1224px对应90°(1.5708rad) → fx=fy≈1224/1.5708≈779
+# TODO: 棋盘格标定后替换 (calibrate_fisheye.py 输出)
+image_width: 3264
+image_height: 2448
+camera_matrix: [779.0, 0.0, 1632.0,
+                0.0, 779.0, 1224.0,
+                0.0, 0.0, 1.0]
+distortion_coefficients: [0.0, 0.0, 0.0, 0.0]

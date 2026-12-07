@@ -1,0 +1,8 @@
+<launch>
+  <node name="fisheye_rectify" pkg="usb_cam" type="fisheye_rectify.py" output="screen" ns="usb_cam">
+    <param name="calib_file" value="$(find usb_cam)/config/fisheye_cam.yaml" />
+    <param name="out_width" value="1600" />
+    <param name="out_height" value="1200" />
+    <param name="fov_deg" value="110.0" />
+  </node>
+</launch>

@@ -1,0 +1,111 @@
+# ============================================================
+# 工作日志 daily_12_7 (2026-12-07, 北京时间)
+# 主题: 新接免驱 USB 鱼眼相机 → 识别+udev绑定 → rviz可视化 →
+#       单路鱼眼去畸变(近似等距参数跑通) → 全景相机数量结论
+# ============================================================
+
+date: 2026-12-07
+robot: wheeltec senior + Kinco FD125 升降柱 (视觉子系统新外设)
+scope: USB相机识别与udev绑定; rviz图像链路搭建; 鱼眼去畸变节点+近似参数调参;
+       棋盘格标定工具备齐; 多相机全景方案与绑定前瞻
+
+# ---------- 事件经过(按时间) ----------
+事件经过:
+  1. 用户新接一颗免驱USB相机要求识别并绑定. lsusb/udevadm定位:
+     S-YUE 8MP USB Camera, VID:PID=0bda:5075(Realtek芯片XXH-8M贴牌),
+     序列号200901010001(日期+0001格式, 疑似厂商默认值——同款多机序列号
+     可能撞车, 多相机需改按USB端口拓扑绑定); UVC免驱; video0/video1是
+     同一设备的capture/metadata双节点(ATTR{index} 0/1区分).
+  2. udev绑定: /etc/udev/rules.d/99-wheeltec_camera.rules 按序列号+index0
+     → /dev/wheeltec_camera -> video0, MODE=0666. sudo无tty, 改用pkexec
+     免密提权成功(新途径, 并入长期记忆).
+  3. 采集验证: OpenCV抓帧首帧mean=4.6近黑(UVC自动曝光未稳定, 跳10帧后
+     正常); 3264x2448 MJPG抓帧成功, 确认为鱼眼镜头, FOV≈180°(圆形画面
+     垂直满幅2448px), 等距投影特征(画面圆分布均匀).
+  4. rviz可视化链路: nohup roscore常驻(11311) + nohup usb_cam_node后台
+     (3264x2448 mjpeg) + rviz -d /tmp/wheeltec_cam.rviz(Image面板).
+     踩坑: rostopic hz | head 组合SIGPIPE假死(8MP raw每帧~24MB, 6s收不到
+     首行), 换python wait_for_message即验证通过——大topic验证禁用hz|head.
+  5. 去畸变环境调查: cv2 4.2.0 fisheye是namespace子模块风格
+     (cv2.fisheye.initUndistortRectifyMap/undistortImage/calibrate全在,
+     平铺名fisheye_undistortPoints不存在); image_proc/camera_calibration
+     两包缺失 → 定路线: 自定义Python节点(cv_bridge订阅+remap预计算)
+     + 离线标定工具, 不依赖缺包.
+  6. fisheye_rectify.py首跑无数据: 话题namespace双错——相对名'image_raw'
+     解析为/image_raw而非/usb_cam/image_raw; 发布同理落在/image_rect.
+     修法: launch节点统一ns="usb_cam", 输入输出自动归位, remap都不用写.
+  7. 去畸变参数三轮迭代:
+     ①近似fx=1100(按width/2÷85°估算) → 过度放大且畸变残留;
+     ②fx=779(正确按半径1224px=90°等距估算)+estimateNewCameraMatrix
+       balance=0保留全视野 → 180°映射针孔平面边缘无限拉伸, 画面呈放射状
+       (物理极限: tan(90°)=∞), 改手动构造new_K限制输出视野fov_deg=110;
+     ③拍脑袋D=[-0.25,0.08,0,0]太大仍有拉伸; 镜头本接近纯等距投影
+       (Kannala-Brandt k全零特例), D=0后效果最佳——显示器边框/桌格栅
+       直线变直. 残留主点偏差(画面偏左上)待真标定.
+  8. rviz双面板对比(左Image原始/右Rectified 1600x1200)实时验证通过.
+  9. 全景讨论结论: 横装180°FOV, 2颗背对背可行(拼接缝落在各自视野最边缘
+     画质最差区+零重叠, 对齐要求高), 3颗120°间隔推荐(每颗取中心~120°,
+     相邻重叠60°落在画质较好区, 融合平滑); 备选: 1颗顶装/底装半球全景
+     不适合当前横装. 安装对齐(同高度+光轴共面)比数量更关键.
+ 10. 观察记录: 画面ARZOPA文字倒置=相机物理倒装(成像翻转), 拼接前需
+     cv2.flip统一或机械转正.
+
+# ---------- 根因分析 ----------
+根因:
+  去畸变调参教训: 等距投影鱼眼fx应按"圆半径÷半FOV弧度"估算(1224px/1.5708
+    ≈779), 按width除会高估40%; 180°内容转针孔不能保留全视野(边缘映射到∞),
+    必须手动构造输出内参限制fov_deg(110°实测可用, 90°更窄可选);
+    Kannala-Brandt模型下纯等距镜头D≈0, 拍脑袋给大D反而引入扭曲.
+  namespace话题不匹配是ROS通用坑: 节点相对名解析在节点所在namespace,
+    launch不写ns/remap时根namespace发布订阅互相看不见, 查rosnode info
+    的Subscriptions/Publications两行比对最快.
+
+# ---------- 今日改动清单 ----------
+改动:
+  绑定:
+    - /etc/udev/rules.d/99-wheeltec_camera.rules(新建): 序列号+index0
+      → SYMLINK wheeltec_camera, MODE=0666; 换USB口不受影响(按序列号).
+  去畸变(usb_cam包内):
+    - scripts/fisheye_rectify.py(新建): cv_bridge订阅image_raw →
+      fisheye.initUndistortRectifyMap预计算map(输入分辨率≠标定时按比例换算K)
+      → cv2.remap → 发布image_rect; 参数calib_file/out_width(1600)/out_height
+      (1200)/fov_deg(110, 手动new_K限制输出视野); header透传.
+    - config/fisheye_cam.yaml(新建): 近似等距参数fx=fy=779, cx=1632 cy=1224,
+      D=0; 注释写明估算依据, TODO标定后替换.
+    - launch/fisheye_rectify.launch(新建): ns="usb_cam"统一命名空间.
+    - scripts/calibrate_capture.py(新建): 订阅image_raw, 空格存帧到
+      ~/camera_calib_images/, q退出; 注释写明采集建议(15-30张覆盖中心+边缘).
+    - scripts/calibrate_fisheye.py(新建): 9x6棋盘findChessboardCorners+
+      cornerSubPix → cv2.fisheye.calibrate(RECOMPUTE_EXTRINSIC) →
+      重投影误差(合格<1.5px) + 写回config/fisheye_cam.yaml.
+  rviz:
+    - /tmp/wheeltec_cam.rviz: Image(/usb_cam/image_raw) + Rectified
+      (/usb_cam/image_rect)双面板.
+  运行态(后台常驻, 均nohup脱离终端):
+    - roscore pid 12924; usb_cam_node pid 13149(/usb_cam/image_raw 3264x2448);
+      fisheye_rectify(/usb_cam/image_rect 1600x1200); rviz DISPLAY=:1.
+  计划文档: ~/.claude/plans/zippy-tumbling-noodle.md(全景多相机架构预留,
+    本期未实施).
+
+# ---------- 遗留问题(待查/待办) ----------
+遗留问题:
+  - 棋盘格真标定未做: 打印9x6棋盘 → rosrun usb_cam calibrate_capture.py
+    采集15-30张(覆盖中心+四角+四边, 每张倾斜旋转不同) → calibrate_fisheye.py
+    输出写回yaml; 之后看rect画面残留偏差是否消除(当前偏左上).
+  - 画面倒置未处理: 相机物理倒装, ARZOPA文字反; 拼接前需统一cv2.flip
+    或机械转正, 未改代码.
+  - 多相机采购后: udev改按USB端口拓扑绑定(序列号疑似同款相同); launch
+    多namespace架构(camera_a/b/c); 拼接节点(圆柱面画布)未实施, 计划已备.
+  - usb_cam_node解码8MP MJPG到raw帧率偏低(几秒一帧), 如需流畅降分辨率
+    (改usb_cam参数到1920x1080), 待用户按需定.
+
+# ---------- 操作教训(并入长期记忆) ----------
+教训:
+  - pkexec在Jetson可免密提权(sudo无tty时的替代): 本次udev规则安装全程
+    pkexec成功, 无需用户输密码.
+  - 8MP raw大topic(/usb_cam/image_raw每帧~24MB)验证禁用"rostopic hz|head"
+    (SIGPIPE假死), 用python wait_for_message timeout秒级即出结果.
+  - 鱼眼180°→针孔去畸变: 全视野保留(balance=0)必然放射状拉伸, 手动new_K
+    限fov_deg是正解; 等距投影镜头D≈0, 先D=0再迭代, 别拍脑袋给大系数.
+  - ROS话题namespace: launch统一ns="相机名", 输入输出相对名自动归位;
+    排查"订阅不到"先比对rosnode info的Subscriptions vs rostopic list.

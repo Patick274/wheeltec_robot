@@ -1,13 +1,31 @@
-# 这个文件本质上它就是一个手柄遥控(teleop)包,作用是把遥控器的数据转换成底盘速度指令.具体逻辑在 src/control.cpp:
+# 这个文件本质上它就是一个手柄遥控(teleop)包,作用是把遥控器的数据转换成底盘速度指令和升降柱心跳.具体逻辑在 src/control.cpp:
 
 #   功能流程
 #   1. joy_data.launch 启动 joy_node,读取手柄原始数据发布到 /joy 话题
-#   2. control.cpp 订阅 /joy,把摇杆值换算成 geometry_msgs/Twist 发布到 /cmd_vel,底盘节点据此运动
-  
-#   除了基本遥控外的几个细节
-#   - 调速:右摇杆(axes[3]/axes[4])实时缩放线速度和角速度(control.cpp:50-51)
-#   - 麦轮模式切换:按 B 键切换为麦克纳姆轮平移模式(左右横移),按 A 键恢复普通转向模式(control.cpp:73-87)
-#   - 默认速度参数:线速度 0.3 m/s,角速度 1 rad/s,可在 launch 中改
+#   2. joycontrol 订阅 /joy,20Hz定时器统一发布:
+#      - 底盘 Twist -> cmd_vel (launch中重映射为 cmd_vel_teleop, 经twist_mux仲裁)
+#      - 升降 Int8 心跳 -> /lift/keyboard_command; 另接4个服务(确认/使能/恢复/停止)
+
+#   键位(均可在launch改参数)
+#   - 左摇杆 axes[1]/[0]: 底盘前后/转向; 右摇杆 axes[4]/[3]: 线/角速度0~2倍调速
+#   - A buttons[0]=普通转向模式, B buttons[1]=麦轮平移模式
+#   - 十字键上下 axes[7]: 升降 升/降, 按住动松手停(方向反改 lift_axis_sign=-1;
+#     十字键若是按钮则 axis_lift=-1, 用 btn_lift_up/down=13/14)
+#   - Y buttons[3]=确认坐标(下限位), X buttons[2]=使能,
+#     LB buttons[4]=悬空快速恢复(重锚+确认), RB buttons[5]=升降停止
+#   - 默认速度参数: 线速度 0.3 m/s, 角速度 1 rad/s, 可在 launch 中改
+
+#   安全与心跳设计
+#   - 底盘 deadman: 推杆才发, 松手补一帧零速后沉默, twist_mux 0.5s超时让位导航
+#   - 升降 deadman: 按住发方向心跳, 松手补一帧0; 后端0.4s无心跳自停兜底
+#   - 掉线防护: joy_node断开后停止一切发布, joycontrol检测 /joy 超 joy_timeout(0.5s)
+#     未更新即底盘+升降一起归零, 不沿用最后一帧指令; joy_data.launch 的
+#     autorepeat_rate=20 保证在线时心跳不中断(别调低到1, 会误判掉线)
+#   - 升降安全门禁(使能/确认/模式3/锁存)由 lift_node 后端强制裁决,
+#     前端只发命令不复制判断, 被拒原因看 lift_node 日志; 服务调用为按下边沿触发一次
+#   - 帧长度防护: 手柄axes/buttons数量不足时丢帧并告警, 防不同型号手柄越界崩溃
+#   - 与 combined_keyboard 不能同时操作升降: 两边都发 /lift/keyboard_command 会互相覆盖,
+#     同一时刻只用一个前端(底盘同理, 键盘空闲零速会压制手柄, 见R1审查结论)
 
 #   导航任务的两点提醒
 #   1. 导航时不需要它.导航(move_base/teb)自己也会发 /cmd_vel,如果同时开着手柄遥控,两个节点会往同一个话题发指令互相打架.建议导航时关闭,或者加 twist_mux 做优先级仲裁.

@@ -1,0 +1,87 @@
+# 工作日志 2026-12-09：手柄遥控器接入(底盘+升降)、掉线保护修复与总启动
+date: '2026-12-09'
+robot: wheeltec senior + Kinco FD125升降柱
+scope: 按亚博手柄教程核对环境并接入现有控制体系; 增加手柄升降键位与总启动; 审查控制逻辑。
+记录时点: 系统时间2026-12-08 20:21 PST (北京时间12-09中午)。
+
+背景与资料边界:
+  - 用户提供亚博教程链接(yahboom.com/build id=15677/15672, cid=732)作为后期手柄方案。
+    页面为SPA, 本机仅取得JS壳; 正文未取到, 按用户转述的标准方案
+    (ros joy包 + joystick测试工具)核对, 未引用教程原文细节。
+  - 前一日gitee私有仓库jdyw-hx邀请链接无法用本机凭据访问
+    (HTTPS存量凭据patrick_zeal失效, SSH公钥未获授权)。
+    需要时在浏览器接受邀请并添加本机公钥或提供令牌; 本次未再尝试。
+  - git全局署名改为 PAIP <1585274308@qq.com>。
+
+环境核查(实机Jetson, Ubuntu 20.04 + Noetic):
+  - ros-noetic-joy 1.15.1 与 joystick 1.7.0 已安装, 无需新装。
+    (教程对应melodic; 20.04对应noetic, 包名不同方案相同。)
+  - /dev/input/js0 当前不存在: 手柄接收器未插, 真机验证待硬件到位。
+
+已有基础(未新增方案, 在工作区存量包上扩展):
+  - wheeltec_joy包(文件夹wheeltec_joy_control, 包名以package.xml为准):
+    自带vendored joy_node(读/dev/input/js0发/joy) + joycontrol(joy→Twist),
+    已有deadman发布与twist_mux仲裁接入(cmd_vel_teleop优先级100/导航10)。
+  - 升降前端接口与combined_keyboard一致: /lift/keyboard_command(Int8心跳)
+    + enable_keyboard/confirm_keyboard_coordinates/reference_from_frame/keyboard_stop
+    四个服务; 后端lift_node强制门禁(使能/确认/模式3/锁存, 心跳超时0.4s)。
+
+本次变更(手柄键位与启动):
+  control.cpp(重写, 键位均可launch改参):
+    - 底盘: 左摇杆axes[1]/[0]前后转向, 右摇杆axes[4]/[3]线角速度0~2倍调速,
+      A普通转向/B麦轮平移(沿用原语义与上限0.3m/s×2)。
+    - 升降: 十字键axes[7]升/降, 按住动松手停; Y确认坐标(下限位),
+      X使能, LB悬空恢复(重锚+确认), RB升降停止。
+    - 十字键若为按钮而非轴: axis_lift=-1切buttons[13]/[14]; 方向反改lift_axis_sign。
+    - 服务调用按下边沿只触发一次; 帧长度防护按实际用到的最大轴/键号计算, 不足丢帧告警。
+    - 20Hz定时器统一发布底盘与升降心跳(替代原纯回调发布)。
+  joy_data.launch: autorepeat_rate 1Hz→20Hz。
+  joy_control.launch( wheeltec_joy_control 与 all_control_command 两份同步 ):
+    补全部键位参数与注释。
+  start_all_joy.launch(新增): 底盘+升降CAN节点+手柄+web_param_server,
+    不带合并键盘(避免双前端互抢 /cmd_vel_teleop 与 /lift/keyboard_command)。
+  ~/.bash_aliases: 新增 start_robot_joy(仓库外文件, 不入库)。
+  CMakeLists.txt/package.xml: 补声明 sensor_msgs/geometry_msgs/std_srvs 依赖
+    (原有代码已在用但未声明, 属补齐而非新增)。
+  wheeltec_joy_control/explain.yaml: 同步键位表、心跳与掉线保护说明。
+
+控制逻辑审查(本次重点):
+  发现并已修的问题:
+    - 定时器化引入掉线失控隐患: 改为20Hz定时器重发后, 手柄断开时joy回调不再触发,
+      若不处理会永远沿用最后一帧指令(底盘持续开/升降持续动)。
+      原版纯回调发布在断开时自然停止, 反而安全。
+    - 修复: joycontrol增加/joy新鲜度检查(joy_timeout=0.5s, launch可调),
+      掉线即底盘+升降一起归零, 各补一帧零指令后沉默;
+      joy_node在设备断开后停止一切发布(含autorepeat), 心跳消失是可靠掉线判据,
+      故配套把autorepeat提到20Hz(在线时稳态不中断; 勿调回1Hz, 会误判掉线)。
+  核对通过项:
+    - 链路: 手柄→joy_node(20Hz)→/joy→joycontrol(20Hz定时器)→/cmd_vel_teleop
+      →twist_mux(优先级100, 超时0.5s)→/cmd_vel→底盘门控(需/lift/base_motion_permit,
+      0.3s新鲜度)→STM32串口。
+    - 升降: 十字键→/lift/keyboard_command心跳→lift_node后端门禁→CAN→FD125。
+    - 单线程ros::spin, 回调与定时器无竞态; 服务调用偶发阻塞可接受(与键盘同)。
+    - twist_mux输出cmd_vel_out→cmd_vel重映射接线正确; web_param_server只调
+      update_speed_zones服务, 与手柄无指令冲突。
+    - 手柄版总启动不含键盘, 键盘版start_all.launch与alias start_robot不变。
+  保留未改项:
+    - 摇杆过死区即满速(bang-bang), 非比例控制; 沿用原有手感未改。
+      首轮室外如需更细低速控制可再议改比例映射。
+    - R1键盘空闲发零速问题仍在combined_keyboard中, 手柄模式不启动键盘故不触发;
+      键盘版修复仍属室外实验计划顺序1范围。
+
+验证边界:
+  - 本次仅本机构建(catkin_make --pkg wheeltec_joy, 0错误)与launch XML语法校验;
+    未接手柄、未启动ROS、未发运动指令; 以上链路结论为代码级核对, 非上机验证。
+  - /dev/input/js0不存在时的表现: joy_node每秒重试打开, 插上自动恢复, 无需重启launch。
+
+手柄到货后验证顺序(建议):
+  1. jstest /dev/input/js0 核对轴序与键号(十字键轴/按钮形态、方向符号)。
+  2. start_robot_joy 启动; rostopic echo /joy 与 /cmd_vel_teleop 核对映射。
+  3. 架空或受控环境先测: 松手自停、拔接收器掉线归零(底盘+升降)、
+     twist_mux让位导航; 再落地低速走行。
+  4. 升降先按既有键盘验收同序: Y确认(下限位)→X使能→十字键小行程,
+     确认松手停与RB停止; 再与底盘联调。
+  5. 通过前不把手柄模式用于室外实验阶段A的停止验收替代项。
+
+本次文件变更: 上述wheeltec_joy_control与all_control_command内文件及本日志;
+  未修改控制参数、原点、驱动器配置; ~/.bash_aliases为仓库外文件。

@@ -1,0 +1,45 @@
+<launch>
+  <arg name="lift_config" default="$(find kinco_lift_control)/config/lift.yaml"/>
+  <!-- ============================================================
+    手柄版一键总启动: 底盘 + 升降柱CAN节点 + 手柄遥控(不带键盘)
+
+    用法(二选一):
+      cd ~/wheeltec_robot/src/all_control_command/launch && roslaunch start_all_joy.launch
+      任意终端: start_robot_joy   (alias, 等价于上面一条)
+
+    手柄键位(可在 wheeltec_joy/launch/joy_control.launch 改):
+      左摇杆 = 底盘移动, 右摇杆 = 速度0~2倍调速
+      A/B = 普通转向/麦轮平移
+      十字键上/下 = 升降 升/降(按住动松手停)
+      Y = 确认坐标(先在下限位按) -> X = 使能
+      LB = 悬空快速恢复, RB = 升降停止
+
+    注意:
+    1. 本launch不启动合并键盘。键盘与手柄同时操作会互相覆盖
+       /lift/keyboard_command 与 /cmd_vel_teleop, 二选一。
+       需要键盘请改用 start_all.launch (alias start_robot)。
+    2. 手柄接收器需先插好, 设备为 /dev/input/js0。
+       joy_node打不开设备会每秒重试, 插上后自动恢复, 不用重启launch。
+    3. 运行前确保 can0 已UP (同 start_all, 见该文件注释)。
+    4. 底盘互锁: 需 /lift/base_motion_permit 正常, 底盘才响应手柄
+       (设计如此); 验证 rostopic hz /lift/status 有持续数据。
+    5. 升降安全门禁由 lift_node 后端强制裁决; 手柄按下无反应时
+       先看 roslaunch 日志中 confirm/enable 服务的返回信息。
+    ============================================================ -->
+
+  <!-- 1. 底盘: 串口节点 + twist_mux + TF/URDF + robot_pose_ekf -->
+  <include file="$(find turn_on_wheeltec_robot)/launch/turn_on_wheeltec_robot.launch"/>
+
+  <!-- 2. 升降柱CAN节点: 发布 /lift/status 与底盘互锁许可 /lift/base_motion_permit -->
+  <include file="$(find kinco_lift_control)/launch/lift.launch">
+    <arg name="config" value="$(arg lift_config)"/>
+  </include>
+
+  <!-- 3. 手柄遥控: joy_node读/dev/input/js0 -> /joy,
+       joycontrol -> /cmd_vel_teleop(twist_mux高优先级) + /lift/keyboard_command心跳 -->
+  <include file="$(find wheeltec_joy)/launch/joy_control.launch"/>
+
+  <!-- 4. Web调参(不改速度指令, 与手柄无冲突) -->
+  <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"/>
+
+</launch>

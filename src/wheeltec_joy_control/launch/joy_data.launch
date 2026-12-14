@@ -1,10 +1,14 @@
 <launch>
   <node pkg="wheeltec_joy" type="joy_node" name="wheeltec_joy" output="screen" >
-    <param name="dev" type="string" value="/dev/input/js0" />
+    <!--udev规则99-wheeltec_gamepad: 045e:028e(X-input模式手柄)固定到wheeltec_gamepad,
+        不随js编号漂移;实测手柄: Flydigi Dune Fox(8轴11键,标准Xbox360布局)-->
+    <param name="dev" type="string" value="/dev/input/wheeltec_gamepad" />
     <param name="deadzone" value="0.12" />
     <!--autorepeat: 无事件时也以20Hz重发当前状态.
         joycontrol 依赖它判断手柄在线(joy_timeout=0.5s);
         设备断开后 joy_node 停止一切发布, 心跳随之消失触发保护-->
     <param name="autorepeat_rate" type="double" value="20" />
+    <!--本手柄无rumble需求; 置空跳过dev_ff, 避免默认event0的force feedback告警-->
+    <param name="dev_ff" type="string" value="" />
   </node>
 </launch>

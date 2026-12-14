@@ -1,0 +1,50 @@
+# 工作日志 2026-12-13：手柄到货识别(Flydigi Dune Fox)、数据流实测与开机自启(含自检)
+date: '2026-12-13'
+robot: wheeltec senior + Kinco FD125升降柱
+scope: 识别新到手柄接收器; 实测键位映射与数据流; 配置手柄机器人开机自启(启动前先自检)。
+
+手柄识别:
+  型号: Flydigi Dune Fox(飞智沙漠狐), 2.4G接收器, X-input模式
+    (系统枚举为 Microsoft X-Box 360 pad, VID:PID=045e:028e)。
+  过程坑: 手柄开机前系统只有 Xiaomi键鼠接收器+Rapoo键盘, 无任何GamePad用法设备;
+    手柄开机后出现 /dev/input/js0。
+  布局: ioctl实测 8轴11键, 标准Xbox360: axes[0/1]左摇杆, axes[2]LT, axes[3/4]右摇杆,
+    axes[5]RT, axes[6/7]十字键, buttons[0-5]=A/B/X/Y/LB/RB。
+  方向符号实测: 左摇杆前推=axes[1] +1.0; 十字键上=axes[7] +1.0
+    → 既有launch配置(axis_linear=1, axis_lift=7, lift_axis_sign=1.0)全部零改动。
+  休眠坑: 手柄闲置数分钟自动休眠→事件停止但设备保留, /joy卡在末次值
+    (本次表现为LT/RT钉死+1.0); 唤醒=按手柄任意键/HOME。
+
+数据流实测(不起底盘,无运动风险):
+  /joy 20Hz(autorepeat); 静置时 /cmd_vel_teleop 0帧(deadman静默不压导航);
+  按下键/推杆各轴键号与12-09配置完全一致。
+
+开机自启配置:
+  udev: /etc/udev/rules.d/99-wheeltec_gamepad.rules
+    按VID:PID 045e:028e固定 /dev/input/wheeltec_gamepad -> js*, MODE=0666。
+  joy_data.launch: dev改用稳定名; dev_ff置空(本手柄无rumble需求,关掉默认event0的FF告警)。
+  自检脚本: all_control_command/scripts/robot_preflight.sh(失败即非零退出)
+    1.手柄接收器 2.can0已UP 3.底盘串口 4.工作区已构建 5.无残留rosmaster/roslaunch
+    (5项对应历史坑; 1-3项带60s等待窗口覆盖启动早期设备未就绪)。
+  启动包装: scripts/start_joy_robot.sh(source ROS+工作区后roslaunch start_all_joy)。
+  systemd用户服务: ~/.config/systemd/user/wheeltec-joy-robot.service
+    ExecStartPre=自检, ExecStart=整栈; Restart=always/RestartSec=10(自检失败热插自动恢复);
+    loginctl enable-linger phm 免登录开机自启; 已enable。
+  实测: 服务启动→11节点全起(/joy 20Hz); stop干净(0残留);
+    stop后立即手动start被自检正确拒绝(残留进程保护), 10s后systemd重试自动恢复。
+
+冲突警告(重要):
+  服务运行时不要再手动 start_robot/start_all.launch(同名节点互挤);
+  需要键盘版先 systemctl --user stop wheeltec-joy-robot(或新别名 robot_stop)。
+  新别名: robot_stop / robot_start / robot_status。
+
+验证边界: 自启服务为当前会话实测启动/停止/重启; 未做整机reboot验证(择机断电重启确认)。
+
+本次文件变更:
+  - /etc/udev/rules.d/99-wheeltec_gamepad.rules(新建, 系统侧)
+  - ~/.config/systemd/user/wheeltec-joy-robot.service(新建, 用户侧)
+  - ~/.bash_aliases(robot_stop/start/status, 仓库外)
+  - wheeltec_joy_control/launch/joy_data.launch(稳定名+dev_ff置空)
+  - all_control_command/scripts/robot_preflight.sh, start_joy_robot.sh(新建)
+  - all_control_command/CMakeLists.txt(install登记), explain.yaml(自启说明+冲突警告)
+  手柄映射配置零改动(实测与12-09参数一致)。

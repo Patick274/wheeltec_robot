@@ -60,6 +60,22 @@
 # keyboard_teleop.launch         键盘控制(指令走 twist_mux 高优先级端)
 # joy_control.launch             手柄控制(同上,松手 0.5s 后导航自动接管)
 
+# ---------- 开机自启(systemd用户服务, 2026-12-13新增) ----------
+# wheeltec-joy-robot.service: 开机自动执行 自检 -> start_all_joy.launch
+#   安装时已 enable + loginctl enable-linger(免登录自启), 服务文件在
+#   ~/.config/systemd/user/wheeltec-joy-robot.service
+#   自检(scripts/robot_preflight.sh, 失败则10s后systemd自动重试, 热插可恢复):
+#     1.手柄接收器(/dev/input/wheeltec_gamepad, udev规则045e:028e固定名)
+#     2.can0已UP  3.底盘串口/dev/wheeltec_controller  4.工作区已构建
+#     5.无残留rosmaster/roslaunch(防2026-12-10同名互挤的坑)
+#   常用命令:
+#     systemctl --user status wheeltec-joy-robot   # 看状态
+#     systemctl --user stop wheeltec-joy-robot     # 停(手柄即失效,机械不动)
+#     systemctl --user start wheeltec-joy-robot    # 起
+#     journalctl --user -u wheeltec-joy-robot      # 看日志(可能需--directory)
+#   ★冲突警告: 服务运行时不要再手动跑 start_robot/start_all.launch
+#     (同名节点互挤); 需要键盘版先 systemctl --user stop 本服务。
+#
 # ---------- 键盘控制方式(start_all.launch 弹出的合并xterm窗口) ----------
 # 窗口顶部常驻同一张键位表. 焦点必须在xterm窗口内按键才有效.
 #

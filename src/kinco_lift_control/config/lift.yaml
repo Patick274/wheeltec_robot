@@ -1,4 +1,4 @@
-# 实物默认只读;完成标定与限位验证后再开放运动.完整说明见根目录explain.yaml.
+# 本机现场配置已开放四项门禁，非只读。换机或重新标定时需重新核验。
 # can_interface为Linux网卡名;不是COM口,不是/dev/ttyUSB0.
 can_interface: can0
 node_id: 1

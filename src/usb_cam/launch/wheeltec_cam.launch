@@ -2,16 +2,27 @@
   <!-- 相机链路一键启动: fisheye_cam(8MP采集+去畸变一体, ~10fps) + TF -->
   <!-- 用法: roslaunch usb_cam wheeltec_cam.launch -->
   <!-- 显示: rosrun rviz rviz -d $(rospack find usb_cam)/rviz/wheeltec_cam.rviz -->
+  <!-- 默认保留预览配置；细节比较可用 out_width:=1440 out_height:=1080
+       fov_deg:=90 publish_raw:=false。更大输出的帧率须在Jetson实测。 -->
+  <arg name="device" default="/dev/wheeltec_camera"/>
+  <arg name="capture_width" default="3264"/>
+  <arg name="capture_height" default="2448"/>
+  <arg name="calib_file" default="$(find usb_cam)/config/fisheye_cam.yaml"/>
+  <arg name="out_width" default="1024"/>
+  <arg name="out_height" default="768"/>
+  <arg name="fov_deg" default="110.0"/>
+  <arg name="publish_raw" default="true"/>
+  <arg name="raw_width" default="960"/>
   <node name="fisheye_cam" pkg="usb_cam" type="fisheye_cam.py" output="screen" ns="usb_cam">
-    <param name="device" value="/dev/wheeltec_camera" />
-    <param name="width" value="3264" />
-    <param name="height" value="2448" />
-    <param name="calib_file" value="$(find usb_cam)/config/fisheye_cam.yaml" />
-    <param name="out_width" value="1024" />
-    <param name="out_height" value="768" />
-    <param name="fov_deg" value="110.0" />
-    <param name="publish_raw" value="true" />
-    <param name="raw_width" value="960" />
+    <param name="device" value="$(arg device)" />
+    <param name="width" type="int" value="$(arg capture_width)" />
+    <param name="height" type="int" value="$(arg capture_height)" />
+    <param name="calib_file" value="$(arg calib_file)" />
+    <param name="out_width" type="int" value="$(arg out_width)" />
+    <param name="out_height" type="int" value="$(arg out_height)" />
+    <param name="fov_deg" type="double" value="$(arg fov_deg)" />
+    <param name="publish_raw" type="bool" value="$(arg publish_raw)" />
+    <param name="raw_width" type="int" value="$(arg raw_width)" />
   </node>
   <node name="usb_cam_tf" pkg="tf2_ros" type="static_transform_publisher" args="0 0 0 0 0 0 1 map usb_cam"/>
 </launch>

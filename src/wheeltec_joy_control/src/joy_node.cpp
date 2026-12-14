@@ -30,6 +30,7 @@
 
 // \author: Blaise Gassend
 
+#include <algorithm>
 #include <string>
 
 #include <dirent.h>
@@ -385,6 +386,7 @@ public:
         int select_out = select(joy_fd+1, &set, nullptr, nullptr, &tv);
         if (select_out == -1)
         {
+          if (errno != EINTR) break;
           tv.tv_sec = 0;
           tv.tv_usec = 0;
           continue;
@@ -412,10 +414,11 @@ public:
 
         if (FD_ISSET(joy_fd, &set))
         {
-          if (read(joy_fd, &event, sizeof(js_event)) == -1 && errno != EAGAIN)
-          {
-            break;  // Joystick is probably closed. Definitely occurs.
-          }
+          const ssize_t bytes = read(joy_fd, &event, sizeof(event));
+          if (bytes < 0 && (errno == EAGAIN || errno == EINTR))
+            continue;
+          if (bytes != static_cast<ssize_t>(sizeof(event)))
+            break;  // EOF/short read: never reuse the previous event.
 
           joy_msg.header.stamp = ros::Time().now();
           event_count_++;
@@ -564,11 +567,21 @@ public:
         diagnostic_.update();
       }  // End of joystick open loop.
 
-      close(ff_fd_);
+      if (ff_fd_ != -1) close(ff_fd_);
+      ff_fd_ = -1;
       close(joy_fd);
       ros::spinOnce();
       if (nh_.ok())
       {
+        // Force the controller to require neutral even after a very short reconnect.
+        // Older subscribers index the arrays directly. Preserve the last layout.
+        if (!joy_msg.axes.empty() && !joy_msg.buttons.empty())
+        {
+          std::fill(joy_msg.axes.begin(), joy_msg.axes.end(), 0.0f);
+          std::fill(joy_msg.buttons.begin(), joy_msg.buttons.end(), 0);
+          joy_msg.header.stamp = ros::Time(0);
+          pub_.publish(joy_msg);
+        }
         ROS_ERROR("Connection to joystick device lost unexpectedly. Will reopen.");
       }
     }

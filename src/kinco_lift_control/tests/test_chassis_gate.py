@@ -56,6 +56,14 @@ class ChassisGateTests(unittest.TestCase):
     def test_tiny_command(self): self.run_case('tiny_command')
     def test_invalid_command(self): self.run_case('invalid_command')
     def test_old_process(self): self.run_case('old_process')
+    def test_overspeed(self): self.run_case('overspeed')
+
+    def test_short_read_does_not_feed_serial_parser(self):
+        cpp = (BASE / 'src/wheeltec_robot.cpp').read_text(encoding='utf-8')
+        body = cpp.split('bool turn_on_robot::Get_Sensor_Data_New()', 1)[1]
+        before_frame = body.split('Receive_Data.rx[count]', 1)[0]
+        self.assertRegex(before_frame, r'if\s*\(Stm32_Serial.read\(.*?\)\s*!=\s*1\)')
+        self.assertIn('return false;', before_frame)
     def test_uncommanded_motion(self): self.run_case('uncommanded_motion')
 
     def test_real_serial_entry_uses_gate_and_independent_queue(self):

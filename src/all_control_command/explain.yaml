@@ -1,9 +1,9 @@
 # ============================================================
 # all_control_command 说明
 # ============================================================
-# 2026-12-03审查更新: 实物默认门禁关闭。收回必须由正式lift节点监督,
-# 先start_all.launch keyboard:=false, 确认门禁/限位/保留帧后再quick_home。
-# 最新问题与验收边界见 kinco_lift_control/docs/PROGRESS_20261203.md。
+# 当前实物配置已开放四项门禁。手柄服务自启后不得重复启动底盘、键盘或导航整栈。
+# 常规收回使用已有 lift 节点监督的 quick_home。先确认底盘停稳、无遥控心跳、坐标参考有效。
+# 变更与未验证项见 日志/daily_12_14.yaml。
 
 # ---------- 这个目录是干什么的 ----------
 # 把"小车控制相关"的 launch 文件集中拷贝到 launch/ 下,
@@ -39,11 +39,10 @@
 #     中断/断更时尽力调用/lift/stop;停止请求仍须以实际反馈确认。
 #     完成后人工reference_here物理对零,再恢复键盘;不自动使能或续跑。
 # emergency_home.launch          ★ 应急直连CAN收回(12-02事故工具,12-10改名独立)
-#     场景: 柱子悬空且键盘无法使能(坐标确认丢失/会话死锁),一条命令直接收回。
-#     前提: /lift节点没在跑(双主站抢SDO);绕开lift节点监督,只认物理限位开关。
-#     过程: 1000rpm巡航→减速区→100rpm压下限位→零速撤使能自动退出;
-#           卡死5s/总超时/反向/finally清零速度保护。
-#     完成后: 启动start_all,键盘 c → 空格;若编码器帧已漂移,c确认在下限位重建坐标帧。
+#     仅适用于标定可信、底盘已停稳、无其他控制端的应急场景。没有常规 /lift 全部监督。
+#     与新版 lift_node 按本机网络命名空间、CAN接口及站号互斥，无法排除外部主站。
+#     检查门禁、减速区、反向、编码器跳变、下限位及停稳反馈。异常退出不保证实际停稳。
+#     编码器漂移、开关与坐标矛盾、实际状态不明时停止排查，禁止盲目重试。
 #     调速: roslaunch emergency_home.launch cruise_rpm:=600 approach_rpm:=80
 # turn_on_wheeltec_robot.launch  ★ 底盘总启动(最先开)
 #     底盘串口节点 + twist_mux 速度仲裁 + TF/URDF + robot_pose_ekf
@@ -70,7 +69,7 @@
 #     5.无残留rosmaster/roslaunch(防2026-12-10同名互挤的坑)
 #   常用命令:
 #     systemctl --user status wheeltec-joy-robot   # 看状态
-#     systemctl --user stop wheeltec-joy-robot     # 停(手柄即失效,机械不动)
+#     systemctl --user stop wheeltec-joy-robot     # 停止服务，机械停稳须独立确认
 #     systemctl --user start wheeltec-joy-robot    # 起
 #     journalctl --user -u wheeltec-joy-robot      # 看日志(可能需--directory)
 #   ★冲突警告: 服务运行时不要再手动跑 start_robot/start_all.launch

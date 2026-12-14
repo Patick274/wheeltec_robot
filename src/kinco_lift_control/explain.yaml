@@ -48,7 +48,7 @@
   "scripts/status_logger.py": "连续记录带时间戳状态CSV"
   "scripts/nudge_up.py": "历史上限位试验前置工具,直接CAN,不属于正式恢复/底盘联调入口"
   "scripts/estop_direct.py": "直接CAN诊断工具,不能代替物理急停或正式通信监督"
-  "config/lift.yaml": "真实参数,四项门禁默认false,工作制110s预算/300s冷却"
+  "config/lift.yaml": "本机现场配置四项门禁已开放，工作制110s预算/300s冷却，预算仅作状态提示"
   "launch/lift.launch": "默认simulate=false,加载参数并启动/lift,不自动重连"
   "srv/": "MoveLift/JogLift/MoveTopHeight;其它恢复服务使用std_srvs/Trigger"
   "CMakeLists.txt": "生成服务、安装正式节点/配置/文档;修改后在Jetson重新catkin_make"

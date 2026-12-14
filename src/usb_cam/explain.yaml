@@ -139,3 +139,23 @@
 #   - 画面倒置/文字镜像: 相机物理倒装, 拼接前需统一翻转(cv2.flip)或机械转正, 未处理
 #   - 多相机全景(计划): 横装180°FOV, 2颗背对背可行(拼接缝在画质最差区),
 #     3颗120°间隔推荐(重叠60°融合平滑); 安装对齐(同高+光轴共面)最关键
+
+# # ---------- 画质排查补记 (2026-12-08) ----------
+# 只启动wheeltec_cam.launch即可完成采集和去畸变。不要同时启动
+# fisheye_rectify.launch：后者会读取已缩小的image_raw，再向同一个image_rect
+# 输出；相同话题混入两路不同分辨率和采样质量的图像，显示与测频都不可靠。
+# 当前image_raw是960宽预览，不是8MP原生图。排查全幅模糊时先保存同场景
+# 原生帧、1024输出、1440输出，按相同视角裁剪和相同显示比例比较。
+# wheeltec_cam.launch已开放参数，原默认1024x768/110度/raw960保持：
+#   中心细节: roslaunch usb_cam wheeltec_cam.launch out_width:=1440 out_height:=1080 fov_deg:=90 publish_raw:=false
+#   同视角对照: roslaunch usb_cam wheeltec_cam.launch out_width:=1440 out_height:=1080 fov_deg:=110 publish_raw:=false
+#   原生图诊断: roslaunch usb_cam wheeltec_cam.launch raw_width:=0
+# 切换前先正常停止旧相机实例。原生raw每帧约24MB，只作短时本机诊断，
+# 确认磁盘和链路余量；以上方案的帧率尚未在Jetson实测，不保证维持原帧率。
+# 90度方案裁掉周边、让中心物体占更多输出像素；不是保留全部110度内容。
+# 不把1600/1920输出或插值锐化当作传感器真实细节增加。K/D仍为估算，
+# 先采集覆盖中心和边缘的真实棋盘图；禁止按一张预览图猜D。
+# 采集标定时确认实际输入尺寸；不同传感器裁切模式不能仅按宽高比例换K。
+# raw缩小时当前resize默认线性，可评估INTER_AREA抗混叠；remap不支持
+# INTER_AREA，不能直接替换。CUBIC/LANCZOS4需用同一原生帧对比，后者可能有振铃。
+# 算法与采样分析记录在src/日志/daily_12_8.yaml的鱼眼画质检查补记。

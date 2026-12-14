@@ -56,6 +56,14 @@ int main(int argc, char** argv) {
     assert(gate.output(0.1)[0] == 0);
     gate.permit(first, 0.1);
     assert(gate.output(0.1)[0] == 0.005);
+  } else if (test == "overspeed") {
+    gate.permit(first, 0.1);
+    for (const auto& v : {V{{1.01,0,0}}, V{{0.8,0.8,0}}, V{{0,0,-2.1}}}) {
+      gate.command(v, 0.1);
+      assert((gate.output(0.1) == V{{0,0,0}}));
+    }
+    gate.command(V{{0.6,0.4,2}}, 0.1);
+    assert(gate.output(0.1)[0] == 0.6);
   } else if (test == "invalid_command") {
     gate.permit(first, 0.1);
     gate.command(V{{std::numeric_limits<double>::quiet_NaN(), 0, 0}}, 0.1);

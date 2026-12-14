@@ -37,9 +37,9 @@ def finite(value, label):
 class LiftConfig:
     """读取参数快照;未知标定值保持0,由validate_motion禁止运动."""
     def __init__(self, params):
-        self.motion_enabled = bool(params.get('motion_enabled', False))
-        self.commissioned = bool(params.get('commissioning_confirmed', False))
-        self.limits_verified = bool(params.get('drive_limits_verified', False))
+        self.motion_enabled = params.get('motion_enabled') is True
+        self.commissioned = params.get('commissioning_confirmed') is True
+        self.limits_verified = params.get('drive_limits_verified') is True
         # counts是驱动器有效反馈精度,不一定等于编码器铭牌上的2^位数.
         self.counts = finite(params.get('encoder_counts_per_rev', 0), 'encoder counts')
         self.mm_rev = finite(params.get('mm_per_motor_rev', 0), 'mm per motor rev')
@@ -52,7 +52,7 @@ class LiftConfig:
         self.jog_max = finite(params.get('max_jog_mm', 1), 'max jog')
         self.timeout = finite(params.get('motion_timeout_s', 30), 'motion timeout')
         self.tolerance = finite(params.get('position_tolerance_mm', 0.2), 'position tolerance')
-        self.keyboard_enabled = bool(params.get('keyboard_control_enabled', False))
+        self.keyboard_enabled = params.get('keyboard_control_enabled') is True
         self.keyboard_timeout = finite(params.get('keyboard_command_timeout_s', 0.4), 'keyboard timeout')
         self.coordinate_tolerance = finite(params.get('keyboard_reference_tolerance_mm', 1), 'reference tolerance')
         self.budget_seconds = finite(params.get('motion_budget_s', 110), 'motion budget')
@@ -88,6 +88,12 @@ class LiftConfig:
             raise LiftReject('Confirm encoder_counts_per_rev, mm_per_motor_rev and travel_mm first.')
         if self.counts != int(self.counts):
             raise LiftReject('encoder_counts_per_rev must be an integer.')
+
+    def home_slow_boundary(self, cruise):
+        # 预留 200 ms 轮询周期和理论减速距离，仍需实测。
+        braking_mm = (cruise / 60) ** 2 / (2 * self.accel) * self.mm_rev
+        guard_mm = cruise * self.mm_rev / 300 + braking_mm + self.coordinate_tolerance
+        return self.zones.down_switch + math.ceil(guard_mm * self.counts / self.mm_rev)
 
     def velocity_raw(self, rpm):
         """rpm -> 驱动器内部速度DEC;不能把rpm数值直接写入6081."""
@@ -582,12 +588,8 @@ class LiftController:
             self.last_error = 'Home descending under supervision; confirm lower limit and standstill.'
 
     def _set_home_speed(self):
-        # 预留200ms轮询周期+理论减速距离;不能替代真实停止距离验收。
-        braking_mm = (self.home_cruise / 60) ** 2 / (2 * self.cfg.accel) * self.cfg.mm_rev
-        guard_mm = self.home_cruise * self.cfg.mm_rev / 300 + braking_mm + self.cfg.coordinate_tolerance
-        guard_counts = math.ceil(guard_mm * self.cfg.counts / self.cfg.mm_rev)
         requested = (self.home_approach if
-                     self.position <= self.cfg.zones.down_switch + guard_counts else self.home_cruise)
+                     self.position <= self.cfg.home_slow_boundary(self.home_cruise) else self.home_cruise)
         rpm = min(requested, self._speed_cap())
         self.command_rpm = -rpm
         self.recover_velocity = -self.cfg.velocity_raw(rpm)

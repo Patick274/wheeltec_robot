@@ -20,10 +20,10 @@ wait_for() { # $1=描述 $2=探测命令
 }
 
 info "=== 开机自检开始 ==="
-wait_for "手柄接收器(/dev/input/wheeltec_gamepad 或 js0)" \
-  '[ -e /dev/input/wheeltec_gamepad ] || ls /dev/input/js* '
+wait_for "手柄接收器(/dev/input/wheeltec_gamepad)" \
+  '[ -c /dev/input/wheeltec_gamepad ] && [ -r /dev/input/wheeltec_gamepad ]'
 wait_for "can0 已UP" 'ip link show can0 | grep -q "state UP"'
-wait_for "底盘串口(/dev/wheeltec_controller)" '[ -e /dev/wheeltec_controller ]'
+wait_for "底盘串口(/dev/wheeltec_controller)" '[ -c /dev/wheeltec_controller ] && [ -r /dev/wheeltec_controller ] && [ -w /dev/wheeltec_controller ]'
 [ -f "$HOME/wheeltec_robot/devel/setup.bash" ] || fail "工作区未构建(~/wheeltec_robot/devel/setup.bash 不存在,先 catkin_make)"
 info "OK: 工作区已构建"
 if pgrep -f 'rosmaster|roslaunch' >/dev/null 2>&1; then

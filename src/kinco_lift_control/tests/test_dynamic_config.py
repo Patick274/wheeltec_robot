@@ -54,3 +54,29 @@ class DynamicConfigTests(unittest.TestCase):
             self.fail('dynamic_reconfigure startup callback must accept dict: ' + str(exc))
         self.assertEqual(self.configs[0]['base_linear_speed'], 0.15)
         self.assertEqual(self.configs[0]['base_angular_speed'], 0.25)
+
+    def test_base_speed_bounds_and_invalid_reconfigure(self):
+        node = wiring.load_script('combined_keyboard').CombinedKeyboard()
+        for _ in range(35):
+            node.action(('speed', 1.1))
+        self.assertEqual((node.speed, node.turn), (1.0, 2.0))
+        node.dyn_base_cb(dict(base_linear_speed=float('nan'), base_angular_speed=-1), 0)
+        self.assertEqual((node.speed, node.turn), (1.0, 2.0))
+        for _ in range(60):
+            node.action(('speed', 0.9))
+        self.assertEqual((node.speed, node.turn), (0.01, 0.01))
+
+    def test_stop_immediately_clears_ramp_before_service(self):
+        module = wiring.load_script('combined_keyboard')
+        module.Twist = Mock
+        node = module.CombinedKeyboard()
+        node.action(('move', 1, 1))
+        for _ in range(4):
+            node.publish_base()
+        node.base_pub.reset_mock()
+        node.halt.side_effect = lambda: self.assertTrue(node.base_pub.publish.called)
+        node.action('stop')
+        node.publish_base()
+        for call in node.base_pub.publish.call_args_list:
+            twist = call.args[0]
+            self.assertEqual((twist.linear.x, twist.angular.z), (0, 0))

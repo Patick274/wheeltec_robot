@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
-from kinco_lift.controller import LiftConfig
+from kinco_lift.controller import LiftConfig, LiftReject
 
 
 def flat_config(path):
@@ -52,12 +52,29 @@ class ConfigurationTests(unittest.TestCase):
             with self.subTest(path=name):
                 self.assertNotIn(b'\r', (chassis / name).read_bytes(), 'Use LF, not CRLF/CR.')
 
-    def test_physical_stays_locked_and_uses_confirmed_scaling(self):
+    def test_motion_needs_explicit_boolean_authorization(self):
+        params = flat_config(ROOT / 'config/lift.yaml')
+        for key in ('motion_enabled', 'commissioning_confirmed', 'drive_limits_verified',
+                    'keyboard_control_enabled'):
+            for invalid in (None, False, 'false', 1):
+                with self.subTest(key=key, value=invalid):
+                    values = dict(params)
+                    if invalid is None:
+                        values.pop(key)
+                    else:
+                        values[key] = invalid
+                    cfg = LiftConfig(values)
+                    if key == 'keyboard_control_enabled':
+                        self.assertFalse(cfg.keyboard_enabled)
+                    else:
+                        with self.assertRaises(LiftReject):
+                            cfg.validate_motion()
+
+    def test_physical_profile_matches_dec10_and_confirmed_scaling(self):
         cfg = LiftConfig(flat_config(ROOT / 'config/lift.yaml'))
-        self.assertFalse(cfg.motion_enabled)
-        self.assertFalse(cfg.commissioned)
-        self.assertFalse(cfg.limits_verified)
-        self.assertFalse(cfg.keyboard_enabled)
+        # 12-10 现场配置已开放，缺失授权的拒动由上一个测试单独验证。
+        cfg.validate_motion()
+        self.assertTrue(cfg.keyboard_enabled)
         self.assertEqual(cfg.counts, 65536)
         self.assertEqual(cfg.mm_rev, 2.25)
         # 2026-10-28 用户实测H0=2.05m(下限位静止);此前必须为None,未知不能填占位值.

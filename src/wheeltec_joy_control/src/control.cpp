@@ -4,7 +4,9 @@
 #include <std_msgs/Int8.h>
 #include <std_srvs/SetBool.h>
 #include <std_srvs/Trigger.h>
+#include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -28,7 +30,7 @@
 //
 // 心跳方式: 20Hz 定时器重发当前状态.
 //   底盘: 推杆时持续发, 松手补一帧零速后沉默, twist_mux 超时让位导航.
-//   升降: 按住时持续发方向, 松手补一帧 0; 后端另有0.4s超时兜底.
+//   升降: 按住时持续发方向, 使能、停止和松手后短时重发回中，空闲时静默。
 class WheeltecJoy
 {
 public:
@@ -58,12 +60,21 @@ public:
     // 要求 joy_node 的 autorepeat_rate(见joy_data.launch)明显快于该值。
     pnh.param<double>("joy_timeout", joy_timeout_, 0.5);
 
-    // 键值数量下限: 取所有用到索引的最大值, 帧不足时整体丢弃
-    need_axes_ = std::max(axis_linear_, std::max(axis_angular_,
+    for (int index : {axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_,
+                      btn_mode_normal_, btn_mode_mecanum_, btn_lift_confirm_,
+                      btn_lift_enable_, btn_lift_resume_, btn_lift_halt_})
+      if (index < 0) throw std::invalid_argument("negative joy index");
+    if ((axis_lift_ < 0 && (btn_lift_up_ < 0 || btn_lift_down_ < 0)) ||
+        !(joy_timeout_ > 0 && joy_timeout_ <= 0.5) || std::abs(lift_axis_sign_) != 1 ||
+        !(vlinear_ > 0 && vlinear_ <= 0.5) || !(vangular_ > 0 && vangular_ <= 1.0))
+      throw std::invalid_argument("invalid joy mapping, speed or timeout");
+
+    // 键值数量下限: 取所有用到索引的最大值, 帧不足时停止
+    need_axes_ = (size_t)std::max(axis_linear_, std::max(axis_angular_,
                   std::max(axis_scale_lin_, axis_scale_ang_))) + 1;
     if (axis_lift_ >= 0)
       need_axes_ = std::max(need_axes_, (size_t)axis_lift_ + 1);
-    need_buttons_ = std::max(btn_mode_normal_,
+    need_buttons_ = (size_t)std::max(btn_mode_normal_,
                     std::max(btn_mode_mecanum_,
                     std::max(btn_lift_confirm_,
                     std::max(btn_lift_enable_,
@@ -79,26 +90,47 @@ public:
     enable_cli_  = nh_.serviceClient<std_srvs::SetBool>(lift_ns_ + "/enable_keyboard");
     resume_cli_  = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/reference_from_frame");
     halt_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/keyboard_stop");
-    joy_sub_ = nh_.subscribe<sensor_msgs::Joy>("joy", 10, &WheeltecJoy::joyCallback, this);
-    timer_ = nh_.createTimer(ros::Duration(0.05), &WheeltecJoy::timerCallback, this);
+    joy_sub_ = nh_.subscribe<sensor_msgs::Joy>("joy", 1, &WheeltecJoy::joyCallback, this);
+    timer_ = nh_.createWallTimer(ros::WallDuration(0.05), &WheeltecJoy::timerCallback, this);
   }
 
 private:
+  void invalidate()
+  {
+    base_active_ = false;
+    lift_dir_ = 0;
+    need_neutral_ = true;
+    publishCommands();
+  }
+
   void joyCallback(const sensor_msgs::Joy::ConstPtr& joy)
   {
-    last_joy_time_ = ros::Time::now();  // 任何帧都证明手柄在线, 供定时器新鲜度判断
-    if (joy->axes.size() < need_axes_ || joy->buttons.size() < need_buttons_)
+    const double now = ros::SteadyTime::now().toSec();
+    const double age = (ros::Time::now() - joy->header.stamp).toSec();
+    if (joy->axes.size() < need_axes_ || joy->buttons.size() < need_buttons_ ||
+        joy->header.stamp.isZero() || age < 0 || age > joy_timeout_ ||
+        !std::all_of(joy->axes.begin(), joy->axes.end(),
+                     [](float a){return std::isfinite(a) && std::abs(a) <= 1.001f;}) ||
+        !std::all_of(joy->buttons.begin(), joy->buttons.end(),
+                     [](int b){return b == 0 || b == 1;}))
     {
-      ROS_WARN_THROTTLE(2.0, "joy frame too small: axes=%zu(need %zu) buttons=%zu(need %zu), ignored",
-                        joy->axes.size(), need_axes_, joy->buttons.size(), need_buttons_);
+      invalidate();
+      ROS_WARN_THROTTLE(2.0, "invalid or stale joy frame; return controls to neutral");
       return;
+    }
+    if (now - last_joy_time_ > joy_timeout_) invalidate();
+    last_joy_time_ = now - age;
+    if (prev_buttons_.size() != joy->buttons.size())
+    {
+      invalidate();
+      prev_buttons_.assign(joy->buttons.size(), 0);
     }
 
     // ---- 底盘摇杆 -> 目标Twist(只更新状态, 由定时器统一发布) ----
     const double lin_key = joy->axes[axis_linear_];
     const double ang_key = joy->axes[axis_angular_];
-    const double acce_x = joy->axes[axis_scale_lin_] + 1.0;   // 右摇杆倍率0~2
-    const double acce_z = joy->axes[axis_scale_ang_] + 1.0;
+    const double acce_x = std::max(0.0, std::min(2.0, joy->axes[axis_scale_lin_] + 1.0));   // 右摇杆倍率0~2
+    const double acce_z = std::max(0.0, std::min(2.0, joy->axes[axis_scale_ang_] + 1.0));
     const int dir = (lin_key > 0) ? 1 : -1;  // 前进/后退, 倒车时转向反向
 
     double lin_x = 0.0, ang_z = 0.0;
@@ -135,8 +167,45 @@ private:
                   joy->buttons[btn_lift_down_] ? -1 : 0;
     }
 
-    // ---- 按钮边沿触发(只在按下瞬间执行一次) ----    if (prev_buttons_.size() != joy->buttons.size())
-      prev_buttons_.assign(joy->buttons.size(), 0);
+    // RB 先发升降零，再请求停止。按住期间屏蔽使能、确认、恢复和升降方向。
+    const bool halt = joy->buttons[btn_lift_halt_];
+    if (halt || lift_needs_release_)
+    {
+      lift_needs_release_ = halt || lift_dir_ != 0;
+      lift_dir_ = 0;
+    }
+    if (need_neutral_ || halt || lift_needs_release_)
+    {
+      if (need_neutral_)
+      {
+        need_neutral_ = lin_key != 0 || ang_key != 0 || lift_dir_ != 0 ||
+            lift_needs_release_ || std::any_of(joy->buttons.begin(), joy->buttons.end(),
+                                               [](int b){return b != 0;});
+        base_active_ = false;
+        lift_dir_ = 0;
+      }
+      const bool stop_edge = halt && !prev_buttons_[btn_lift_halt_];
+      prev_buttons_ = joy->buttons;
+      if (stop_edge)
+      {
+        publishCommands();
+        callTrigger(halt_cli_, "keyboard_stop");
+        neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
+      }
+      return;
+    }
+    // 方向未松开时不同时确认、重锚或使能。
+    const int services = joy->buttons[btn_lift_enable_] + joy->buttons[btn_lift_confirm_]
+                         + joy->buttons[btn_lift_resume_];
+    if (services > 1 || (services && lift_dir_))
+    {
+      lift_needs_release_ = true;
+      lift_dir_ = 0;
+      prev_buttons_ = joy->buttons;
+      publishCommands();
+      return;
+    }
+    // 按钮只在 0 -> 1 时触发。
     for (size_t i = 0; i < joy->buttons.size(); ++i)
     {
       if (!joy->buttons[i] || prev_buttons_[i])
@@ -157,32 +226,34 @@ private:
         callEnable();
       else if ((int)i == btn_lift_resume_)
         callResume();
-      else if ((int)i == btn_lift_halt_)
-        callTrigger(halt_cli_, "keyboard_stop");
     }
     prev_buttons_ = joy->buttons;
   }
 
-  void timerCallback(const ros::TimerEvent&)
+  void timerCallback(const ros::WallTimerEvent&)
   {
-    // 手柄掉线防护: joy_node在设备断开后会停止一切发布(含autorepeat),
-    // /joy 超过 joy_timeout_ 未更新即视为掉线, 底盘与升降一起归零,
-    // 防止沿用最后一帧指令继续动作。掉线期间借助下方 was_active 各补发一帧零指令。
-    if ((ros::Time::now() - last_joy_time_).toSec() > joy_timeout_)
+    // 此处只能检测 /joy 断流，不能识别接收器仍在重发旧状态的无线掉线。
+    if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
     {
       if (base_active_ || lift_dir_ != 0)
         ROS_WARN_THROTTLE(1.0, "joy stale > %.1fs, force stop (gamepad disconnected?)", joy_timeout_);
-      base_active_ = false;
-      lift_dir_ = 0;
+      invalidate();
+      return;
     }
+    publishCommands();
+  }
 
+  void publishCommands()
+  {
     // 底盘: 推杆持续发, 松手补一帧零速后沉默
     if (base_active_ || base_was_active_)
       base_pub_.publish(base_active_ ? base_cmd_ : geometry_msgs::Twist());
     base_was_active_ = base_active_;
 
-    // 升降: 按住持续发方向心跳, 松手补一帧0; 后端0.4s超时兜底
-    if (lift_dir_ != 0 || lift_was_active_)
+    // 首帧零到达时轴可能仍在减速，短时重发，避免持续打断受监督收回。
+    const double now = ros::SteadyTime::now().toSec();
+    if (!lift_dir_ && lift_was_active_) neutral_until_ = now + 0.5;
+    if (lift_dir_ != 0 || now < neutral_until_)
     {
       std_msgs::Int8 msg;
       msg.data = lift_dir_;
@@ -205,7 +276,16 @@ private:
     std_srvs::SetBool srv;
     srv.request.data = true;
     if (enable_cli_.call(srv))
+    {
       ROS_INFO("enable_keyboard: %s", srv.response.message.c_str());
+      if (srv.response.success)
+      {
+        neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
+        std_msgs::Int8 neutral;
+        neutral.data = 0;
+        lift_pub_.publish(neutral);
+      }
+    }
     else
       ROS_WARN("enable_keyboard: call failed (lift_node not running?)");
   }
@@ -230,7 +310,7 @@ private:
   ros::Subscriber joy_sub_;
   ros::Publisher base_pub_, lift_pub_;
   ros::ServiceClient confirm_cli_, enable_cli_, resume_cli_, halt_cli_;
-  ros::Timer timer_;
+  ros::WallTimer timer_;
 
   int axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_;
   int btn_mode_normal_, btn_mode_mecanum_;
@@ -246,7 +326,8 @@ private:
   int lift_dir_ = 0;
   bool lift_was_active_ = false;
   double joy_timeout_ = 0.5;
-  ros::Time last_joy_time_ = ros::Time::now();
+  double last_joy_time_ = 0, neutral_until_ = 0;
+  bool need_neutral_ = true, lift_needs_release_ = false;
   std::vector<int> prev_buttons_;
   geometry_msgs::Twist base_cmd_;
 };

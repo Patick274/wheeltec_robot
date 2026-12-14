@@ -1,5 +1,5 @@
 <launch>
-  <!-- 默认实物只读;simulate=true使用内存模拟器,完全不打开物理CAN接口. -->
+  <!-- 默认连接实物，当前 lift.yaml 已开放运动门禁。simulate=true 仅使用内存模拟器。 -->
   <arg name="simulate" default="false"/>
   <arg name="can_interface" default="can0"/>
   <arg name="node_id" default="1"/>

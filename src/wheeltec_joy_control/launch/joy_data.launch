@@ -4,6 +4,8 @@
         不随js编号漂移;实测手柄: Flydigi Dune Fox(8轴11键,标准Xbox360布局)-->
     <param name="dev" type="string" value="/dev/input/wheeltec_gamepad" />
     <param name="deadzone" value="0.12" />
+    <!--保留 JS_EVENT_INIT 的轴值，防止启动时已经推杆却上报假回中。-->
+    <param name="default_trig_val" type="bool" value="true" />
     <!--autorepeat: 无事件时也以20Hz重发当前状态.
         joycontrol 依赖它判断手柄在线(joy_timeout=0.5s);
         设备断开后 joy_node 停止一切发布, 心跳随之消失触发保护-->

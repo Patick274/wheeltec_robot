@@ -13,7 +13,10 @@ class LiftMotionGate {
   explicit LiftMotionGate(std::uint64_t seed = 1) : next_id_(seed ? seed : 1) {}
 
   void command(const Velocity& value, double now) {
-    command_ = valid(value) ? value : Velocity{{0, 0, 0}};
+    // Match BaseSpeed.cfg; never clip measured feedback.
+    const bool allowed = valid(value) && std::hypot(value[0], value[1]) <= 1.0
+                         && std::abs(value[2]) <= 2.0;
+    command_ = allowed ? value : Velocity{{0, 0, 0}};
     command_time_ = now;
     if (!valid(value) || nonzero(value)) stationary_since_ = -1;
     update_request(now);

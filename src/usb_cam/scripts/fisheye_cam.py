@@ -27,7 +27,9 @@ class FisheyeCam:
         self.raw_w = rospy.get_param('~raw_width', 960)
         calib_file = rospy.get_param('~calib_file', '')
 
-        with open(calib_file) as f:
+        if min(self.w, self.h, self.out_w, self.out_h) <= 0 or not 0 < self.fov_deg < 180:
+            raise ValueError('Invalid capture size, output size or horizontal field of view.')
+        with open(calib_file, encoding='utf-8') as f:
             d = yaml.safe_load(f)
         K = np.array(d['camera_matrix'], dtype=np.float64).reshape(3, 3)
         self.D = np.array(d['distortion_coefficients'], dtype=np.float64).reshape(4, 1)
@@ -70,32 +72,50 @@ class FisheyeCam:
         rospy.on_shutdown(self._shutdown)
 
     def _capture_loop(self):
-        while not self.stop_ev.is_set():
-            ok, img = self.cap.read()
-            if ok:
-                self.dq.append(img)
+        try:
+            while not self.stop_ev.is_set():
+                ok, img = self.cap.read()
+                if not ok or img is None:
+                    rospy.logwarn_throttle(2, 'fisheye_cam: no new frame')
+                    self.stop_ev.wait(0.05)
+                    continue
+                stamp = rospy.Time.now()
+                if img.shape[:2] != (self.h, self.w):
+                    reason = 'fisheye_cam: received %dx%d, expected %dx%d; check capture mode' % (
+                        img.shape[1], img.shape[0], self.w, self.h)
+                    rospy.logerr(reason)
+                    self.dq.clear()
+                    rospy.signal_shutdown(reason)
+                    return
+                self.dq.append((stamp, img))
+        except (cv2.error, OSError) as exc:
+            self.dq.clear()
+            rospy.signal_shutdown('fisheye_cam: capture failed: %s' % exc)
+        finally:
+            self.cap.release()
 
     def _shutdown(self):
         self.stop_ev.set()
-        self.th.join(timeout=2)
+        if threading.current_thread() is not self.th:
+            self.th.join(timeout=2)
 
     def run(self):
         while not rospy.is_shutdown():
-            if not self.dq:
+            try:
+                stamp, img = self.dq.pop()
+            except IndexError:
                 rospy.sleep(0.001)
                 continue
-            img = self.dq[-1]
             rect = cv2.remap(img, self.map1, self.map2, cv2.INTER_CUBIC,
                              borderMode=cv2.BORDER_CONSTANT)
-            stamp = rospy.Time.now()
             msg = self.bridge.cv2_to_imgmsg(rect, encoding='bgr8')
             msg.header.stamp = stamp
             msg.header.frame_id = 'usb_cam'
             self.pub_rect.publish(msg)
             if self.pub_raw is not None:
                 if self.raw_w > 0 and self.raw_w < img.shape[1]:
-                    small = cv2.resize(img, (self.raw_w, int(
-                        self.raw_w * img.shape[0] / img.shape[1])))
+                    raw_h = max(1, int(self.raw_w * img.shape[0] / img.shape[1]))
+                    small = cv2.resize(img, (self.raw_w, raw_h), interpolation=cv2.INTER_AREA)
                 else:
                     small = img
                 raw = self.bridge.cv2_to_imgmsg(small, encoding='bgr8')

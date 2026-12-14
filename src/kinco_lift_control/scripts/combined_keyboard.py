@@ -45,6 +45,15 @@ BANNER = """
 """
 
 
+def checked_speeds(linear, angular):
+    """与 BaseSpeed.cfg、Web 调参范围一致。"""
+    if not all(type(v) in (int, float) for v in (linear, angular)):
+        raise ValueError('Expected numeric base speeds.')
+    if not 0.01 <= linear <= 1.0 or not 0.01 <= angular <= 2.0:
+        raise ValueError('Base speed outside 0.01..1 m/s or 0.01..2 rad/s.')
+    return round(linear, 4), round(angular, 4)
+
+
 class CombinedKeyboard:
     def __init__(self):
         self.ns = rospy.get_param('~lift_namespace', '/lift').rstrip('/')
@@ -55,8 +64,8 @@ class CombinedKeyboard:
         self.status, self.status_time = {}, None
         self.direction, self.last_arrow, self.escape_time = 0, None, None
         # 底盘状态(初值与turtlebot_teleop_key一致)
-        self.speed = float(rospy.get_param('~base_linear_speed', 0.15))
-        self.turn = float(rospy.get_param('~base_angular_speed', 0.25))
+        self.speed, self.turn = checked_speeds(rospy.get_param('~base_linear_speed', 0.15),
+                                               rospy.get_param('~base_angular_speed', 0.25))
         self.base_x, self.base_th, self.last_move = 0.0, 0.0, None
         self.control_speed, self.control_turn = 0.0, 0.0
         self.base_hold_s = 0.5  # 无新移动键超过0.5s底盘目标回零(依赖终端按键重复)
@@ -64,7 +73,7 @@ class CombinedKeyboard:
         self.parser = ArrowParser(extra_keys=CHASSIS_KEYS)
         # ROS接口
         self.lift_pub = rospy.Publisher(self.ns + '/keyboard_command', Int8, queue_size=1)
-        self.base_pub = rospy.Publisher('/cmd_vel_teleop', Twist, queue_size=5)
+        self.base_pub = rospy.Publisher('/cmd_vel_teleop', Twist, queue_size=1)
         self.sub = rospy.Subscriber(self.ns + '/status', String, self.status_cb, queue_size=1)
         self.enable = rospy.ServiceProxy(self.ns + '/enable_keyboard', SetBool)
         self.confirm = rospy.ServiceProxy(self.ns + '/confirm_keyboard_coordinates', Trigger)
@@ -109,6 +118,12 @@ class CombinedKeyboard:
     def base_zero(self):
         self.base_x, self.base_th = 0.0, 0.0
 
+    def stop_base(self):
+        self.base_zero()
+        self.control_speed, self.control_turn = 0.0, 0.0
+        self.last_move = None
+        self.publish_base()
+
     def publish_base(self):
         if self.last_move is None or time.monotonic() - self.last_move > self.base_hold_s:
             self.base_zero()
@@ -147,8 +162,12 @@ class CombinedKeyboard:
             config['base_linear_speed'] = self.speed
             config['base_angular_speed'] = self.turn
             return config
-        self.speed = round(float(config['base_linear_speed']), 4)
-        self.turn = round(float(config['base_angular_speed']), 4)
+        try:
+            self.speed, self.turn = checked_speeds(config['base_linear_speed'], config['base_angular_speed'])
+        except ValueError as exc:
+            rospy.logwarn('Ignoring invalid base speeds: %s', exc)
+            config.update(base_linear_speed=self.speed, base_angular_speed=self.turn)
+            return config
         rospy.set_param('~base_linear_speed', self.speed)
         rospy.set_param('~base_angular_speed', self.turn)
         print('base speed %.3f m/s, turn %.3f rad/s' % (self.speed, self.turn))
@@ -171,12 +190,10 @@ class CombinedKeyboard:
                 self.base_x, self.base_th = action[1], action[2]
                 self.last_move = time.monotonic()
             elif action[0] == 'base_stop':
-                self.base_zero()
-                self.control_speed, self.control_turn = 0.0, 0.0
-                self.last_move = None
+                self.stop_base()
             elif action[0] == 'speed':
-                self.speed = round(self.speed * action[1], 4)
-                self.turn = round(self.turn * action[1], 4)
+                self.speed = min(1.0, max(0.01, round(self.speed * action[1], 4)))
+                self.turn = min(2.0, max(0.01, round(self.turn * action[1], 4)))
                 # set_param持久化到参数服务器,param_tuner与下次重读都能拿到
                 rospy.set_param('~base_linear_speed', self.speed)
                 rospy.set_param('~base_angular_speed', self.turn)
@@ -194,7 +211,7 @@ class CombinedKeyboard:
             return True
         self.neutral()  # 所有非方向动作升降先回中(与原单键盘逻辑一致)
         if action == 'quit':
-            self.base_zero()
+            self.stop_base()
             try:
                 self.halt()
             except rospy.ServiceException:
@@ -217,7 +234,7 @@ class CombinedKeyboard:
             except rospy.ServiceException as exc:
                 rospy.logerr('Keyboard service failed: %s', exc)
         elif action == 'stop':  # ESC/未映射键/未知转义: 双停
-            self.base_zero()
+            self.stop_base()
             try:
                 self.halt()
             except rospy.ServiceException:
@@ -254,8 +271,12 @@ class CombinedKeyboard:
                 self._reload_n = (self._reload_n + 1) % 20
                 if self._reload_n == 0:
                     # param_tuner/rqt/Web等外部工具set_param后约1s内生效
-                    self.speed = float(rospy.get_param('~base_linear_speed', self.speed))
-                    self.turn = float(rospy.get_param('~base_angular_speed', self.turn))
+                    try:
+                        self.speed, self.turn = checked_speeds(
+                            rospy.get_param('~base_linear_speed', self.speed),
+                            rospy.get_param('~base_angular_speed', self.turn))
+                    except ValueError as exc:
+                        rospy.logwarn_throttle(2, 'Ignoring invalid base speeds: %s', exc)
                     # 检测变化写回yaml持久化(节流5s);1/2键set_param也走此统一通道
                     now = time.monotonic()
                     if ((self.speed, self.turn) != self._last_saved
@@ -271,8 +292,7 @@ class CombinedKeyboard:
         finally:
             try:
                 self.neutral()
-                self.base_zero()
-                self.publish_base()
+                self.stop_base()
                 if self.halt.resolved_name:
                     self.halt()
             except (rospy.ROSException, rospy.ServiceException):

@@ -29,19 +29,25 @@ class SocketCan:
     先在Linux生成并配置can0等接口;Windows或厂商CANlib API不能替代此接口.
     驱动问题先运行scripts/diagnose_can.py,不由运动程序自动加载驱动或改网卡.
     """
-    def __init__(self, interface):
+    def __init__(self, interface, exclusive_node=None):
         if not hasattr(socket, 'AF_CAN'):
             raise CanError('SocketCAN requires Linux, not Windows.')
-        self.sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+        # Linux 抽象套接字与进程同寿命，覆盖不同 ROS master 下的两个控制入口。
+        self.claim = None
+        self.sock = None
         self.send_lock = threading.Lock()
         try:
+            if exclusive_node is not None:
+                self.claim = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                self.claim.bind('\0kinco-lift:{}:{}'.format(interface, exclusive_node))
+            self.sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
             self.sock.setsockopt(socket.SOL_CAN_RAW, 2, struct.pack('=I', 0x1FFFFFFF))
             self.sock.bind((interface,))
             self.sock.settimeout(0.15)
         except OSError as exc:
-            self.sock.close()
+            self.close()
             raise CanError('Cannot open SocketCAN interface {}: {}. '
-                           'Run diagnose_can.py --interface {} on Jetson first.'.format(
+                           'Check competing axis controllers and run diagnose_can.py --interface {}.'.format(
                                interface, exc, interface)) from exc
 
     def send(self, can_id, data=b'', remote=False):
@@ -68,7 +74,10 @@ class SocketCan:
         return can_id, data[:dlc]
 
     def close(self):
-        self.sock.close()
+        if self.sock is not None:
+            self.sock.close()
+        if self.claim is not None:
+            self.claim.close()
 
 
 class SdoClient:

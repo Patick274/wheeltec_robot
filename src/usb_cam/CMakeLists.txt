@@ -60,6 +60,12 @@ install(TARGETS ${PROJECT_NAME}_node ${PROJECT_NAME}
   LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
 )
 
+catkin_install_python(PROGRAMS
+  scripts/fisheye_cam.py scripts/fisheye_rectify.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+install(DIRECTORY config rviz DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+
 ## Copy launch files
 install(DIRECTORY launch/
   DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch

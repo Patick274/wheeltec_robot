@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ROS1入口:读取配置,订阅底盘状态,提供升降服务并定期发布反馈.
 
-roslaunch kinco_lift_control lift.launch:实物默认只读.
+roslaunch kinco_lift_control lift.launch:默认连接实物，运动授权取决于加载的配置。
 roslaunch kinco_lift_control lift.launch simulate:=true:内存模拟,不打开CAN.
 详细步骤和文件关系见包根目录explain.yaml.
 """
@@ -62,7 +62,7 @@ class LiftNode:
                                   ((self.cfg.zones.upper - self.cfg.zones.lower) * self.cfg.mm_rev / self.cfg.counts
                                    if self.cfg.zones else self.cfg.travel or 200), self.cfg.direction,
                                   self.cfg.zones.lower if self.cfg.zones else 0)
-                     if self.simulate else SocketCan(params.get('can_interface', 'can0')))
+                     if self.simulate else SocketCan(params.get('can_interface', 'can0'), exclusive_node=node_id))
         sdo = SdoClient(transport, node_id, float(params.get('sdo_timeout_s', 0.15)))
         self.axis = LiftController(sdo, self.cfg,
                                    self.parking.health_reason if self.allow_moving else self.parking.reason,

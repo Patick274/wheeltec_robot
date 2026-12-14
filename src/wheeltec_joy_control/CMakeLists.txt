@@ -9,6 +9,7 @@ project(wheeltec_joy)
 ## is used, also find other catkin packages
 find_package(catkin REQUIRED COMPONENTS
   roscpp
+  diagnostic_updater
   rospy
   std_msgs
   sensor_msgs
@@ -130,6 +131,9 @@ target_link_libraries(joycontrol ${catkin_LIBRARIES})
 
 add_executable(joy_node src/joy_node.cpp)
 target_link_libraries(joy_node ${catkin_LIBRARIES})
+
+install(TARGETS joycontrol joy_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+install(DIRECTORY launch config DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 
 ## Declare a C++ library
 # add_library(${PROJECT_NAME}

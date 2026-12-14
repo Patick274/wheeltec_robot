@@ -1,0 +1,77 @@
+# 工作日志 2026-12-10：键盘控制失效排查(四项安全门禁) + quick_home 恢复旧版直连CAN
+date: '2026-12-10'
+robot: wheeltec senior + Kinco FD125升降柱
+scope: 排查"键盘控制不了"根因并开放门禁; 确认编码器恢复; 恢复旧版quick_home一条命令收回。
+记录时点: 系统时间 2026-12-10 21:40 PST。
+
+键盘控制不了排查:
+  现象: 用户 roslaunch start_all.launch 后, 升降与底盘均不动, 且有"启动就退出"印象。
+  排除回归: git diff 确认 combined_keyboard.py/start_all.launch/twist_mux/lift.yaml
+     (当时) 均无本轮手柄改动之外的修改; combined_keyboard 依赖链 import 通过。
+  复现启动: start_all 各节点正常起来(twist_mux订阅cmd_vel_teleop/nav,
+     wheeltec_robot串口打开, lift节点起), 无代码级启动错误。
+  根因: /lift/status 显示 motion_allowed=false, 而四项门禁在 lift.yaml 均为 false,
+     为 2026-12-03 审查"上限位待闭环"时有意关闭:
+       motion_enabled: false / commissioning_confirmed: false
+       drive_limits_verified: false / keyboard_control_enabled: false
+     controller.validate_motion() 要求前三项齐备, keyboard_command 另需 keyboard_enabled,
+     故升降被锁死; 底盘许可 base_motion_permitted 其实在发(true),
+     底盘不动主要是升降锁死连带 + 需现场确认具体现象。
+  修复: 按用户"已核验上限位/驱动限位"确认, 四项门禁开放为 true(保留历史注释并追加12-10记录),
+     实测 motion_allowed=true、base_motion_permitted=true、error_status=0。
+
+编码器状态确认:
+  /lift/status 读 error_status=0 / error_status2=0, digital_inputs=0x20001
+    (下限位真/上限位假), position_counts≈48569, CAN connected=true。
+  结论: 之前 2601=0x4006 编码器通路故障与 12-01 上限位信号线断路均已恢复,
+    12-01 记录的断路问题已解决。参见 [[project-lift-encoder-battery]]。
+
+"启动就退出"的真因(非代码问题):
+  roslaunch 日志出现 "new node registered with same name" 的同名节点冲突,
+  因旧 ROS 会话未彻底退出(残留 master/节点)就启动新会话, 同名节点互相挤掉级联退出。
+  诊断过程中后台 roslaunch + TaskStop 也踩了此坑(TaskStop 脏杀 roslaunch 留孤儿节点)。
+  教训: 启动前先 rosnode list 确认为空, 或旧会话 Ctrl+C 完全退出;
+    [[project-lift-ops-lessons]] 已记录"禁止 TaskStop 停节点"。
+
+quick_home 测试与恢复旧版:
+  背景: 新版 quick_home(12-03) 为受监督服务客户端, 需先 start_all + reference_here
+    建坐标帧 + 撤使能 + 无键盘心跳, 一条命令无法直接收回; 用户直接跑报
+     "/lift/home_to_lower_limit" 服务超时(因为 lift 节点没起)。
+  用户要求: 恢复"之前的样式"(旧版 12-02 直连 CAN, 一条 launch 命令直接收回下限位)。
+  执行: git checkout 3280983 恢复
+       src/kinco_lift_control/scripts/quick_home.py
+       src/all_control_command/launch/quick_home.launch
+     旧版逻辑: 直连 CAN 速度模式, 1000rpm巡航→减速区(keyboard_down_slow_counts)
+     →100rpm压到下限位→触发零速撤使能自动退出; 带卡死5s/总超时/反向/50ms轮询保护,
+     finally清零速度。
+     旧版前提: /lift 节点不能在跑(双主站抢SDO), 当前已满足(无残留进程)。
+     依赖 kinco_lift.canopen(SocketCan/SdoClient) 仍在, 参数读 lift.yaml 最新值
+     (lower=54908, down_slow=2967309)。
+  调速: roslaunch quick_home.launch cruise_rpm:=600 approach_rpm:=80
+
+验证边界:
+  门禁开放与编码器恢复为实机 /lift/status 实测; quick_home 恢复旧版仅完成代码恢复
+  与依赖核对, 柱子收回动作待用户真机执行 roslaunch quick_home.launch 验证。
+
+本次文件变更:
+  - src/kinco_lift_control/config/lift.yaml: 四项门禁 false→true
+  - src/kinco_lift_control/scripts/quick_home.py: 恢复 12-02 直连CAN版
+  - src/all_control_command/launch/quick_home.launch: 恢复 12-02 直连CAN版
+  未提交; 待真机收回验证通过后一并提交并补日志。
+
+# 同日续记: quick_home版本决策(2026-12-13执行)
+版本决策:
+  背景: 12-10回退旧版仅暂存未提交; 新版(受监督客户端)与旧版(直连CAN)各有死穴,
+    新版前置链长单独跑必失败, 旧版绕开lift节点监督。
+    关键事实: 受监督收回核心在lift节点自身 /lift/home_to_lower_limit 服务,
+    新版客户端只是状态监控包装。
+  决定: 用户选择双版本并存。
+  执行:
+    - 旧版直连CAN改名 scripts/emergency_home.py + launch/emergency_home.launch
+      (节点名 emergency_home; 定位注释: 应急工具, 日常受监督收回用quick_home)
+    - 新版受监督客户端恢复为 quick_home.py/launch(git checkout HEAD)
+    - CMakeLists catkin_install_python 补登记 emergency_home.py
+    - all_control_command/explain.yaml 同步双工具说明与原生清单
+  验证: catkin_make --pkg kinco_lift_control 0错误; devel链接生成;
+    py_compile与launch XML校验通过; 未在真机执行收回动作。
+  X3插头: 用户已物理验证(12-10数字输入0x30000弹跳问题的处理结果)。

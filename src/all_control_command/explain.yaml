@@ -38,6 +38,13 @@
 #     继承正式节点互锁和节点保护;需要下限位、停稳且撤使能反馈才报告完成。
 #     中断/断更时尽力调用/lift/stop;停止请求仍须以实际反馈确认。
 #     完成后人工reference_here物理对零,再恢复键盘;不自动使能或续跑。
+# emergency_home.launch          ★ 应急直连CAN收回(12-02事故工具,12-10改名独立)
+#     场景: 柱子悬空且键盘无法使能(坐标确认丢失/会话死锁),一条命令直接收回。
+#     前提: /lift节点没在跑(双主站抢SDO);绕开lift节点监督,只认物理限位开关。
+#     过程: 1000rpm巡航→减速区→100rpm压下限位→零速撤使能自动退出;
+#           卡死5s/总超时/反向/finally清零速度保护。
+#     完成后: 启动start_all,键盘 c → 空格;若编码器帧已漂移,c确认在下限位重建坐标帧。
+#     调速: roslaunch emergency_home.launch cruise_rpm:=600 approach_rpm:=80
 # turn_on_wheeltec_robot.launch  ★ 底盘总启动(最先开)
 #     底盘串口节点 + twist_mux 速度仲裁 + TF/URDF + robot_pose_ekf
 #     参数: navigation:=true 时同时开导航; local_planner:=teb/dwa(默认 teb)
@@ -138,9 +145,11 @@
 # 修改 launch 请改原件,再重新拷贝到本目录覆盖,否则两处会不同步.
 # 例外(本目录原生,直接改,无拷贝同步问题):
 #   start_all.launch                (一键总启动)
-#   quick_home.launch               (快速复位)
+#   quick_home.launch               (受监督收回客户端)
+#   emergency_home.launch           (应急直连CAN收回)
 #   合并键盘脚本原件: kinco_lift_control/scripts/combined_keyboard.py
 #   受监督收回客户端: kinco_lift_control/scripts/quick_home.py(不直接打开CAN)
+#   应急收回原件:     kinco_lift_control/scripts/emergency_home.py(直连CAN)
 #   按键解析原件:     kinco_lift_control/src/kinco_lift/teleop.py
 # 2026-09-03 拷贝时已包含: local_planner 三级透传,cartographer 组建图,
 # navigation.launch 的 default→value 修复.

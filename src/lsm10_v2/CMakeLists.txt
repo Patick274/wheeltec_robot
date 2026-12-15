@@ -38,7 +38,7 @@ add_executable(lsm10_v2_double
 add_dependencies(lsm10_v2_double ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_link_libraries(lsm10_v2_double ${Boost_LIBRARIES} ${catkin_LIBRARIES})
 
-install(TARGETS lsm10_v2
+install(TARGETS lsm10_v2 lsm10_v2_double
     ARCHIVE DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
     LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
     RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}

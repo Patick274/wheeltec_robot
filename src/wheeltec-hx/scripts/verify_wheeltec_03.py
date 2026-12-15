@@ -10,9 +10,17 @@
 
 **下列话题名/类型的来源声明**（提示词.txt 纪律：不许凭空假设）：
 - 取自机器人侧 catkin 工作空间源码的**离线阅读**（PHM/src，
-  2026-11-10）：`turn_on_wheeltec_robot`（/robot_description 经
-  robot_state_publisher、/tf、/tf_static、/PowerVoltage、/odom）、
-  `kinco_lift_control`（/lift/status 等）。
+  2026-11-10 首读，**2026-12-14 二次复读**）：`turn_on_wheeltec_robot`
+  （/robot_description 经 robot_state_publisher、/tf、/tf_static、
+  /PowerVoltage、/odom）、`kinco_lift_control`（/lift/*）、
+  `usb_cam`（12-07 换代后：fisheye_cam 一体节点发 /usb_cam/image_rect、
+  /usb_cam/image_raw，raw sensor_msgs/Image）、`base_serial.launch` +
+  `twist_mux.yaml`（/cmd_vel 为 mux 独占输出，输入 /cmd_vel_teleop +
+  /cmd_vel_nav）。
+- 二次复读新增的对账项：/usb_cam/image_rect、/usb_cam/image_raw、
+  /lift/busy、/lift/base_motion_permitted、/cmd_vel_nav，以及 /lift
+  新增/补登记服务（home_to_lower_limit、update_speed_zones 等，
+  见 EXPECTED_SERVICES）。
 - 本脚本运行时还会经 rosbridge 自省服务**在线复核**每个话题的存在性
   与类型，打印对账表——对不上的行标 ✗ 并给出真机实际值。
 
@@ -33,10 +41,32 @@ EXPECTED = {
     "/tf_static": "tf2_msgs/TFMessage",
     "/PowerVoltage": "std_msgs/Float32",
     "/odom": "nav_msgs/Odometry",
+    "/imu": "sensor_msgs/Imu",
     "/joint_states": "sensor_msgs/JointState",
+    "/usb_cam/image_rect": "sensor_msgs/Image",
+    "/usb_cam/image_raw": "sensor_msgs/Image",
     "/lift/status": "std_msgs/String",
     "/lift/position_mm": "std_msgs/Float64",
     "/lift/top_height_m": "std_msgs/Float64",
+    "/lift/busy": "std_msgs/Bool",
+    "/lift/base_motion_permitted": "std_msgs/Bool",
+    "/cmd_vel": "geometry_msgs/Twist",
+    "/cmd_vel_nav": "geometry_msgs/Twist",
+}
+
+# 升降服务面对账（12-14 复读后全集；std_srvs 之外的类型见 srv/ 目录）
+EXPECTED_SERVICES = {
+    "/lift/jog": "kinco_lift_control/JogLift",
+    "/lift/move": "kinco_lift_control/MoveLift",
+    "/lift/move_top_height": "kinco_lift_control/MoveTopHeight",
+    "/lift/enable": "std_srvs/SetBool",
+    "/lift/stop": "std_srvs/Trigger",
+    "/lift/escape_upper_limit": "std_srvs/Trigger",
+    "/lift/home_to_lower_limit": "std_srvs/Trigger",
+    "/lift/reset_fault": "std_srvs/Trigger",
+    "/lift/reference_here": "std_srvs/Trigger",
+    "/lift/recover_to_lower_limit": "std_srvs/Trigger",
+    "/lift/update_speed_zones": "kinco_lift_control/UpdateSpeedZones",
 }
 
 
@@ -66,6 +96,19 @@ def reconcile(ros) -> bool:
     if extra:
         print(f"  ＋ 真机上还有未登记话题 {len(extra)} 个（按需扩机型表）: "
               f"{extra[:10]}{'…' if len(extra) > 10 else ''}")
+    print("\n══ 服务对账（离线期望 × 在线自省）══")
+    services = set(ros.get_services())
+    for service, want in EXPECTED_SERVICES.items():
+        if service not in services:
+            print(f"  ✗ {service}: 不在线（期望 {want}）")
+            ok = False
+            continue
+        got = ros.get_service_type(service)
+        mark = "✓" if _norm(got) == _norm(want) else "✗"
+        if mark == "✗":
+            ok = False
+        print(f"  {mark} {service}: {got}"
+              + ("" if mark == "✓" else f"（期望 {want}）"))
     return ok
 
 

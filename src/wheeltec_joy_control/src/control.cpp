@@ -2,6 +2,7 @@
 #include <geometry_msgs/Twist.h>
 #include <sensor_msgs/Joy.h>
 #include <std_msgs/Int8.h>
+#include <std_msgs/Time.h>
 #include <std_srvs/SetBool.h>
 #include <std_srvs/Trigger.h>
 #include <algorithm>
@@ -29,7 +30,7 @@
 //   本节点不复制判断, 只发命令; 被拒原因看 lift_node 日志.
 //
 // 心跳方式: 20Hz 定时器重发当前状态.
-//   底盘: 推杆时持续发, 松手补一帧零速后沉默, twist_mux 超时让位导航.
+//   底盘: 单次动作最多 0.5 s，回中后可重新操作；接管后导航不自动恢复。
 //   升降: 按住时持续发方向, 使能、停止和松手后短时重发回中，空闲时静默。
 class WheeltecJoy
 {
@@ -90,15 +91,27 @@ public:
     enable_cli_  = nh_.serviceClient<std_srvs::SetBool>(lift_ns_ + "/enable_keyboard");
     resume_cli_  = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/reference_from_frame");
     halt_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/keyboard_stop");
+    keyboard_permit_ = nh_.advertise<std_msgs::Time>("/manual/keyboard_permit", 1);
+    last_frame_ = ros::SteadyTime::now().toSec();
     joy_sub_ = nh_.subscribe<sensor_msgs::Joy>("joy", 1, &WheeltecJoy::joyCallback, this);
     timer_ = nh_.createWallTimer(ros::WallDuration(0.05), &WheeltecJoy::timerCallback, this);
   }
 
 private:
+  // 时间戳是短时键盘许可，零值立即撤销。只有手柄断流且结束回中补发才交还。
+  void publishKeyboardPermit(bool grant)
+  {
+    std_msgs::Time msg;
+    if (grant) msg.data = ros::Time::now();
+    keyboard_permit_.publish(msg);
+    granting_keyboard_ = grant;
+  }
+
   void invalidate()
   {
     base_active_ = false;
     lift_dir_ = 0;
+    hold_started_ = -1;
     need_neutral_ = true;
     publishCommands();
   }
@@ -106,6 +119,15 @@ private:
   void joyCallback(const sensor_msgs::Joy::ConstPtr& joy)
   {
     const double now = ros::SteadyTime::now().toSec();
+    // 回中也是在线。异常帧只能触发停止，不能直接把控制权交给键盘。
+    last_frame_ = now;
+    if (granting_keyboard_)
+    {
+      publishKeyboardPermit(false);
+      // 留出旧键盘许可的 150 ms 有效期，再等一帧回中。RB 停止仍可用。
+      handover_until_ = now + 0.2;
+      need_neutral_ = true;
+    }
     const double age = (ros::Time::now() - joy->header.stamp).toSec();
     if (joy->axes.size() < need_axes_ || joy->buttons.size() < need_buttons_ ||
         joy->header.stamp.isZero() || age < 0 || age > joy_timeout_ ||
@@ -167,6 +189,11 @@ private:
                   joy->buttons[btn_lift_down_] ? -1 : 0;
     }
 
+    // 自动重发的 /joy 会带新时间戳。单次动作计时只允许完全回中重置。
+    if (!base_active_ && !lift_dir_)
+      hold_started_ = -1;
+    else if (!need_neutral_ && hold_started_ < 0)
+      hold_started_ = now;
     // RB 先发升降零，再请求停止。按住期间屏蔽使能、确认、恢复和升降方向。
     const bool halt = joy->buttons[btn_lift_halt_];
     if (halt || lift_needs_release_)
@@ -178,7 +205,7 @@ private:
     {
       if (need_neutral_)
       {
-        need_neutral_ = lin_key != 0 || ang_key != 0 || lift_dir_ != 0 ||
+        need_neutral_ = now < handover_until_ || lin_key != 0 || ang_key != 0 || lift_dir_ != 0 ||
             lift_needs_release_ || std::any_of(joy->buttons.begin(), joy->buttons.end(),
                                                [](int b){return b != 0;});
         base_active_ = false;
@@ -232,6 +259,15 @@ private:
 
   void timerCallback(const ros::WallTimerEvent&)
   {
+    const double now = ros::SteadyTime::now().toSec();
+    publishKeyboardPermit(now - last_frame_ > joy_timeout_ && now >= neutral_until_
+                          && !base_active_ && !lift_dir_ && !lift_was_active_);
+    if (hold_started_ >= 0 && ros::SteadyTime::now().toSec() - hold_started_ >= 0.5)
+    {
+      ROS_WARN_THROTTLE(1.0, "continuous motion expired; release controls to re-arm");
+      invalidate();
+      return;
+    }
     // 此处只能检测 /joy 断流，不能识别接收器仍在重发旧状态的无线掉线。
     if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
     {
@@ -308,7 +344,9 @@ private:
 
   ros::NodeHandle nh_;
   ros::Subscriber joy_sub_;
-  ros::Publisher base_pub_, lift_pub_;
+  ros::Publisher base_pub_, lift_pub_, keyboard_permit_;
+  bool granting_keyboard_ = false;
+  double last_frame_ = 0, handover_until_ = 0;
   ros::ServiceClient confirm_cli_, enable_cli_, resume_cli_, halt_cli_;
   ros::WallTimer timer_;
 
@@ -326,7 +364,7 @@ private:
   int lift_dir_ = 0;
   bool lift_was_active_ = false;
   double joy_timeout_ = 0.5;
-  double last_joy_time_ = 0, neutral_until_ = 0;
+  double last_joy_time_ = 0, neutral_until_ = 0, hold_started_ = -1;
   bool need_neutral_ = true, lift_needs_release_ = false;
   std::vector<int> prev_buttons_;
   geometry_msgs::Twist base_cmd_;

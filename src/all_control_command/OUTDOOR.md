@@ -1,0 +1,99 @@
+# 轮式升降机 | 室外实验前检查与数据采集
+
+适用 PHM 源码工作区。当前只有离线验证。现场接入设备、操作升降和走行均需另行确认条件与授权。以下命令从 PHM 根目录运行。只有第一节是纯离线检查。
+
+## 1. Jetson 隔离检查
+
+在已备好 ROS Noetic、项目依赖、g++、Python 3、OpenCV、NumPy 和 PyYAML 的 Jetson 上使用。
+
+```bash
+bash src/all_control_command/scripts/jetson_offline_check.sh --build
+```
+
+脚本先运行控制、导航、相机测试，再把六个包链接到新建的 `~/phm-check-XXXXXXXX` 里构建和安装，核对可执行文件。不启动 ROS master、设备节点或自启服务。省略 `--build` 仅跑测试。记录源码版本、未提交修改、终端输出和跳过项，尤其核对 Linux 进程退出和互斥测试。构建结果不会自动部署。
+
+## 2. 核对控制链
+
+先在执行机构无法动作的条件下核对话题、断流和仲裁。底盘、升降、遥控、双雷达、规划与仲裁配置要使用同一版。检查自启服务，保留一套底盘和升降实例，手柄有信号时独占本机人工控制，键盘待命。不要叠加会另起底盘的旧 navigation.launch、mapping.launch。
+
+**遥控器与键盘的交接**
+
+- 普通图形会话的 `start_all.launch` 同时加载手柄节点和候补键盘。受监督收回的 `keyboard:=false` 同时关闭这两个入口。无界面自启 `start_all_joy.launch` 仍不弹窗口，已有该整栈时如需候补键盘，只在同一 master 的图形终端加 `roslaunch all_control_command keyboard_standby.launch`。原自启自检仍要求接收器在位。
+- 观察 `/joy` 与 `/manual/keyboard_permit`。手柄回中、按键全松也占用控制权，异常帧同样阻止键盘接管。许可时间戳为零时锁定键盘，非零且新鲜才允许。手柄节点定时器停止续发超过 0.15 s 后，键盘也锁定。键盘锁定时 ESC、k 都不能当手柄停止键使用，q 只退出键盘。
+- 手柄数据断流超过 0.5 s 且回中补发结束后，才发放键盘许可。被锁时的按键不排队，松开至少 0.5 s 后重新按键。手柄回来立即撤销许可，键盘原有动作发一次停止并清空。交接等待 0.2 s 后手柄须回中再操作。上述均为软件计时，不代表机械停稳。
+- 两端需同步更新。旧版键盘和直接向共享话题发送的第三方程序不遵守这套许可。只启动键盘而缺少新版 joy_control 时不会取得许可。单独键盘与合并键盘不要同时启动。该规则只处理手柄和键盘之间的归属。
+
+| 来源 | 路径 | 重点检查 |
+|---|---|---|
+| 手柄或键盘 | `/cmd_vel_teleop` → twist_mux | 高优先级，显式零速也接管。键盘空闲后不再连续发底盘零速 |
+| 导航 | `/cmd_vel_planned` → outdoor_guard → `/cmd_vel_nav_checked` → twist_mux | 授权后才接受新目标 |
+| HX 上位机 | `/cmd_vel_nav` → outdoor_guard → `/cmd_vel_nav_checked` → twist_mux | 与导航互斥，旧客户端若提示松手后自动恢复，以实际守卫状态为准 |
+| 输出 | twist_mux → `/cmd_vel` → 底盘 | 用 `rostopic info /cmd_vel` 核对唯一发布者。其他直接发布者会绕过仲裁 |
+
+- 手柄单次走行或升降在 **0.5 s** 达到截止阈值，正常长按也会截止。左摇杆、十字键回中并松开按键再操作。阈值不含调度及机械制动时间。无线接收器可能重复上次输入，不能只看 /joy 频率。RB 只停止升降。
+- `/outdoor_guard/state` 启动为 `manual / startup`。导航和 HX 默认均未授权。两项 SetBool 服务为 `/outdoor_guard/arm_navigation` 和 `/outdoor_guard/arm_remote`。任一传 false 都撤销授权。仅在现场允许测试后才可申请对应模式。
+- 申请要求人工通道静默超过 0.5 s、有效融合扫描、无已知未结束目标。导航还需 0.6 s 内的目标状态，并在授权后创建新目标。10 s 内无首条获准命令即失效。导航和 HX 的试验软件上限为 0.15 m/s 和 0.25 rad/s，按比例缩放，未实测停车距离。
+- 手动底盘命令、非零升降方向、扫描无效、扫描或指令间隔超过 0.30 s 等会撤销相应授权并请求零速。导航退出还会请求取消目标，需复查 /move_base/status。信号恢复后不自动续行。人工通道不经过扫描检查。双雷达须各有新帧和有效回波，开阔地单侧全无回波也可能中断融合。
+- 已有一套基础节点后，可用 `outdoor_overlay.launch` 单独叠加双雷达及建图或定位。默认 `mode:=mapping`。切换前先停止旧叠加层。导航要求 `mode:=navigation`、已核验的地图绝对路径 `map_file:=...` 和 `local_planner:=teb` 或 `dwa`。启动叠加层不会自动授予运动权限。
+
+## 3. 分项记录与回看
+
+在已获授权的现场会话中另开终端，仅订阅已有 ROS 话题。每个 bag 记录一次事件，前后留足观察时间。建议每种情况独立重复三次。
+
+```bash
+python3 src/turn_on_wheeltec_robot/scripts/field_check.py record --seconds 60
+```
+
+默认写入 `~/phm_trials/年月日_时分秒/trial.bag`，时长参数 1–600 秒。可用 `--dir` 指定父目录。默认记录手柄、双路及融合扫描、速度链、里程计、升降状态与许可、守卫、导航状态与取消、TF 和相机信息。带宽与磁盘充足时可加 `--rect` 录去畸变图。检查文件已正常关闭，保留原包。
+
+1. 记录设备版本、操作来源、场地、负载和试次。先分开记录手柄松开、持续推杆、无线休眠、拔出接收器、任一雷达断流和手动接管，核对恢复后是否出现旧指令。
+2. 现场人员另行核验整机急停、断连、上下限位、制动保持和真实停车距离。地面标尺与固定机位视频要能对应事件和停止位置。单独记录升降方向、限位变化、物理停止和保持情况，底盘里程计不能判定升降停稳。
+3. 先看话题质量。能从同步记录确认事件时刻后再传 `--event`，单位为相对包中首条被审计话题记录的秒数。下例 12.4 仅演示格式。没有可靠时间就省略该参数。
+
+```bash
+BAG="$HOME/phm_trials/实际目录/trial.bag"
+python3 src/turn_on_wheeltec_robot/scripts/field_check.py audit "$BAG"
+python3 src/turn_on_wheeltec_robot/scripts/field_check.py audit "$BAG" --event 12.4
+```
+
+| 报告项 | 如何解释 |
+|---|---|
+| missing、start_gap_s、max_gap_s、end_gap_s | 未录到的话题、首尾空档与最大相邻间隔。首尾以监测话题覆盖区间为准，全部同时停更后的空白无法推算。按本次启用的节点核对 |
+| nonadvancing_stamp、stamp_outside_200ms | 消息时间戳未递增、超前或滞后超过 0.2 s 的计数。先核对时钟和传输 |
+| first_zero_delay_s、nonzero_after_zero_delay_s | 从事件到首次 /cmd_vel 零速、再出现非零命令的时间，二者均以事件为起点。指令静默不能当作已记录到零速 |
+| stop.delay_s、stop.travel_m | 从事件到首次持续低速区间起点的时间，以及从事件前最后一个样本累计的平面里程。线速 ≤0.01 m/s 且角速 ≤0.02 rad/s 持续至少 0.5 s |
+| null | 未观察到对应事件或证据不足。里程计时间戳异常、事件前未在运动、样本间隔超过 0.2 s 或观察期不足时不推断停稳 |
+
+报告使用接收时刻。它不能证明串口执行、急停触点动作、实际制动距离或后续始终静止。保留视频、测量记录、原包和报告一起复核。
+
+## 4. 鱼眼相机采集与标定
+
+只在相机允许接入且没有其他程序占用设备时使用采集入口。需要图形桌面。使用平整的 10 列 × 7 行方格板，即 9 列 × 6 行内角点。固定相机和镜头设置，移动标定板，避免反光和运动模糊。
+
+```bash
+RUN="$HOME/camera_calib_images/run01"
+roslaunch usb_cam calibration_capture.launch directory:="$RUN"
+# 退出采集后离线计算，参数顺序为内角点行数、列数
+rosrun usb_cam calibrate_fisheye.py 6 9 --images "$RUN"
+```
+
+- 空格保存 3264×2448 原始 PNG，q 退出。建议采 20–30 张，中心、四边和四角都覆盖，变换远近及倾角，整个棋盘留在画内。至少需要 15 张有效不同视图。日常预览的 960 宽对比图不能替代原图。
+- 每五张有效图留一张验证。核对 `candidate.yaml` 的 `train_rms_px`、`validation_files`、`validation_px`，复查误差最大的视角、边缘直线和同一位置的文字细节。候选结果不覆盖现用参数。复算请换目录或给 `--out` 新路径。复核后用 wheeltec_cam.launch 的 `calib_file` 显式指定候选文件。
+- `/usb_cam/camera_info` 仅对应 `/usb_cam/image_rect`。默认输出 1024×768，配置水平视场 110°。真实可用视场和清晰度需实拍验证。
+
+### 安装外参
+
+在相机刚性安装件坐标系中实测至少六个不同、非共线、分布尽量宽的参照点，尽量分布在不同深度。记录同一张原始鱼眼图上的对应像素。下列 `pairs.yaml` 需填入实测数据，空表不能求解。
+
+```yaml
+parent: camera_mount   # 改为实际刚性父坐标系
+size: [3264, 2448]
+xyz_m: []              # 每行 [x, y, z]，米
+uv_px: []              # 同序每行 [u, v]，原图像素
+```
+
+```bash
+rosrun usb_cam calibrate_fisheye.py --pairs "$RUN/pairs.yaml" --intrinsics "$RUN/candidate.yaml"
+```
+
+输出 `pairs.pose.yaml`。独立检查 `T_parent_optical` 的方向、实测距离、保留参照点投影和 `reprojection_px`，确认后才将 `mount_tf` 字符串传给 wheeltec_cam.launch。默认不发布安装 TF。若相机随升降杆运动，还需单独提供从底盘到活动安装件的动态变换。不能把相机固定在 map 上。

@@ -80,7 +80,7 @@
 #          "roscore cannot run as another roscore/master is already running"——
 #          这是正常提示不是故障, 直接跳过):
 #            nohup roscore &
-#   步骤1: 相机链路一键启动(fisheye_cam 8MP采集+去畸变一体 + TF map→usb_cam):
+#   步骤1: 相机链路一键启动(fisheye_cam 8MP采集+去畸变，默认不发布安装外参):
 #            roslaunch usb_cam wheeltec_cam.launch
 #          输出话题: /usb_cam/image_rect (1024x768去畸变, ~15.6fps)
 #                    /usb_cam/image_raw  (960x720对比小图, ~17.8fps)
@@ -96,9 +96,8 @@
 #            rosrun rviz rviz -d $(rospack find usb_cam)/rviz/wheeltec_cam.rviz
 #          注意: shell 里必须用 rospack find; $(find usb_cam) 是 launch 占位符
 #                语法, 在终端直接跑会被当 GNU find 命令报错, rviz 空配置启动.
-#          想用 Camera 3D面板: Fixed Frame 选 map, Add→Camera,
-#            Image Topic 选 /usb_cam/image_raw 即可(launch已内置TF);
-#            没有TF时Camera空白——Camera是3D投影必须TF, Image是2D纯显示不需要.
+#          Camera 面板本地预览可把 Fixed Frame 选为 usb_cam，选 /usb_cam/image_rect。
+#          /usb_cam/camera_info 与去畸变图共用时间戳和投影参数，不适用于原始鱼眼图。
 #   快速预览(无ROS, OpenCV弹窗, 脚本在/tmp/show_camera.py):
 #     python3 /tmp/show_camera.py  # 窗口里按 q 退出
 
@@ -107,14 +106,11 @@
 #   现状:   config/fisheye_cam.yaml 是近似等距参数(fx=fy=779, D=0),
 #           画面已可用但主点有偏差(画面偏左上)
 #   步骤1: 打印 9x6 棋盘格(内角点)
-#   步骤2: 采集: rosrun usb_cam calibrate_capture.py
-#          空格存帧(15-30张, 覆盖中心+四角+四边, 每张倾斜旋转不同), q退出,
-#          图存 ~/camera_calib_images/
-#   步骤3: 标定: rosrun usb_cam calibrate_fisheye.py
-#          输出重投影误差(合格<1.5px)并自动写回 config/fisheye_cam.yaml,
-#          重启 wheeltec_cam.launch 生效
-#   建议:   标定用图用回8MP高分辨率采集(角点精度好), rectify节点有
-#           分辨率自动换算, 不用改配置
+#   步骤2: 停止旧的相机实例后，roslaunch usb_cam calibration_capture.launch directory:="$HOME/camera_calib_images/run01"
+#          空格保存 3264×2448 原图，建议 20–30 张不同视角，覆盖中心、四角和四边，q 退出。
+#   步骤3: rosrun usb_cam calibrate_fisheye.py 6 9 --images "$HOME/camera_calib_images/run01"
+#          仅生成 candidate.yaml。复核留出图误差和边缘画质后，才用 calib_file 参数指定候选文件。
+#          安装外参测量与求解参见 all_control_command/OUTDOOR.md。
 
 # # ---------- 节点参数(fisheye_cam) ----------
 # rectify参数:
@@ -134,8 +130,7 @@
 #   - VIDIOC_S_FMT/Device busy: 重复launch撞设备(V4L2独占), 见运行步骤1注意
 #   - 屏幕刷 swscaler "yuv422p to rgb24" 警告: 仅旧usb_cam_node路径出现,
 #     usb_cam.cpp已加 av_log_set_level(AV_LOG_ERROR)压制; 新fisheye_cam不产生
-#   - rviz Camera面板空白: 缺TF所致, launch已内置 map→usb_cam 静态TF,
-#     Fixed Frame选map即可; Image面板不需要TF
+#   - rviz Camera 面板空白时检查 Fixed Frame 与相机的 TF 链。仅看图可用 Image 面板。
 #   - 画面倒置/文字镜像: 相机物理倒装, 拼接前需统一翻转(cv2.flip)或机械转正, 未处理
 #   - 多相机全景(计划): 横装180°FOV, 2颗背对背可行(拼接缝在画质最差区),
 #     3颗120°间隔推荐(重叠60°融合平滑); 安装对齐(同高+光轴共面)最关键

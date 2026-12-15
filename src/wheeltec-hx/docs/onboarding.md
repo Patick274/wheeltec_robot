@@ -66,10 +66,20 @@ scripts/run.ps1 monitor wheeltec_03
 
 1. **升降-底盘联锁**：底盘节点在升降未给许可时强制零速
    （`wheeltec_robot.cpp` 的 /lift/base_motion_request/permit 机制）——
-   上位机发速度底盘不动时，先查 /lift/status，这是安全特性不是故障。
-2. **/cmd_vel 经过 twist_mux 仲裁**（手柄优先级高于本链路）——摇杆
-   在用时上位机速度指令可能被压制。
-3. **/lift/status 是 latch 的 JSON 串**（std_msgs/String 承载），
+   上位机发速度底盘不动时，先查 /lift/base_motion_permitted，这是
+   安全特性不是故障。
+2. **/cmd_vel 是 twist_mux 独占输出**（12-09 起）：手柄
+   /cmd_vel_teleop（优先级 100）与本链路 /cmd_vel_nav（优先级 10）
+   仲裁后进底盘——**上位机速度指令必须发 /cmd_vel_nav**，直发
+   /cmd_vel 会与 mux 输出打架；摇杆在用时本链路被压制，松手
+   0.5s（mux timeout）后自动恢复。
+3. **相机是 raw Image，必须 png 压缩订阅**（12-07 换代后）：
+   fisheye_cam 发 /usb_cam/image_rect（sensor_msgs/Image，无压缩
+   变体），1024×768 bgr8 ≈ 2.25MB/帧，不经压缩直推 rosbridge 会爆。
+   订阅带 compression="png"（rosbridge 以 CompressedImage 形态下发，
+   format 类似 "bgr8; png compressed bgr8"）——rosbridge 版本是否
+   支持 png 压缩本身也在上机核实清单里。
+4. **/lift/status 是 latch 的 JSON 串**（std_msgs/String 承载），
    字段集以 lift_node.py 的 publish() 为准，本侧 dict 透传不逐字段建模。
-4. **启动默认只读**：升降柱要先 /lift/enable 才能动（机器人侧安全
+5. **启动默认只读**：升降柱要先 /lift/enable 才能动（机器人侧安全
    设计，README 明确）。

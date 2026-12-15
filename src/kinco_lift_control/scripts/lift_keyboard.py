@@ -11,6 +11,7 @@ import rospy
 from std_msgs.msg import Int8, String
 from std_srvs.srv import SetBool, Trigger
 from kinco_lift.teleop import ArrowParser
+from kinco_lift.keyboard_permit import KeyboardPermit
 
 
 class LiftKeyboard:
@@ -28,6 +29,14 @@ class LiftKeyboard:
         self.confirm = rospy.ServiceProxy(self.ns + '/confirm_keyboard_coordinates', Trigger)
         self.reanchor = rospy.ServiceProxy(self.ns + '/reference_from_frame', Trigger)
         self.halt = rospy.ServiceProxy(self.ns + '/keyboard_stop', Trigger)
+        self.permit = KeyboardPermit(rospy, self.discard_keyboard)
+
+    def discard_keyboard(self):
+        self.parser.pending = b''
+        self.escape_time = None
+        if self.direction:
+            self.neutral()
+        self.direction, self.last_arrow = 0, None
 
     def status_cb(self, msg):
         try:
@@ -46,12 +55,17 @@ class LiftKeyboard:
         self.pub.publish(Int8(data=0))
 
     def publish_current(self):
+        if not self.permit.allowed():
+            return
         if (not self.fresh() or self.last_arrow is None or
                 time.monotonic() - self.last_arrow > self.release_timeout):
             self.direction = 0
         self.pub.publish(Int8(data=self.direction))
 
     def action(self, action):
+        if not self.permit.allowed(key=True):
+            rospy.logwarn_throttle(2, 'Keyboard locked by gamepad or missing permit. Release keys.')
+            return action != 'quit'
         if action in ('up', 'down'):
             state = self.status
             if (not self.fresh() or not state.get('enabled') or
@@ -99,6 +113,8 @@ class LiftKeyboard:
             rospy.loginfo('reference_from_frame %s: %s', anchor.success, anchor.message)
             if not anchor.success and 'already confirmed' not in anchor.message:
                 return
+            if not self.permit.allowed():
+                return
             result = self.confirm()
             rospy.loginfo('confirm %s: %s', result.success, result.message)
         except rospy.ServiceException as exc:
@@ -118,6 +134,7 @@ class LiftKeyboard:
         running = True
         try:
             tty.setcbreak(fd)
+            print('手柄在线时键盘锁定。需持续收到 joy_control 的键盘许可，松键后重新按键。')
             while running and not rospy.is_shutdown():
                 readable, _, _ = select.select([fd], [], [], 0.05)
                 actions = []
@@ -137,9 +154,10 @@ class LiftKeyboard:
                 self.publish_current()
         finally:
             try:
-                self.neutral()
-                if self.halt.resolved_name:
-                    self.halt()
+                if self.permit.allowed():
+                    self.neutral()
+                    if self.halt.resolved_name:
+                        self.halt()
             except (rospy.ROSException, rospy.ServiceException):
                 pass
             finally:

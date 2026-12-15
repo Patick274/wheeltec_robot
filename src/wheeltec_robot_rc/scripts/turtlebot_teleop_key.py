@@ -28,6 +28,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 import rospy
+from kinco_lift.keyboard_permit import KeyboardPermit
 
 from geometry_msgs.msg import Twist
 
@@ -106,7 +107,7 @@ if __name__ == "__main__":
 
     rospy.init_node('turtlebot_teleop')  # 创建ROS节点
     # 创建速度话题发布者,'~cmd_vel'='节点名/cmd_vel'
-    pub = rospy.Publisher('~cmd_vel', Twist, queue_size=5)
+    pub = rospy.Publisher('~cmd_vel', Twist, queue_size=1)
 
     x = 0  # 前进后退方向
     th = 0  # 转向/横向移动方向
@@ -117,11 +118,22 @@ if __name__ == "__main__":
     control_speed = 0  # 前进后退实际控制速度
     control_turn = 0  # 转向实际控制速度
     control_HorizonMove = 0  # 横向移动实际控制速度
+    def discard_keyboard():
+        global x, th, count, control_speed, control_turn, control_HorizonMove
+        if control_speed or control_turn or control_HorizonMove:
+            pub.publish(Twist())
+        x = th = count = control_speed = control_turn = control_HorizonMove = 0
+
+    permit = KeyboardPermit(rospy, discard_keyboard)
     try:
         print(msg)  # 打印控制说明
         print(vels(speed, turn))  # 打印当前速度
-        while (1):
+        while not rospy.is_shutdown():
             key = getKey()  # 获取键值
+            if key == '\x03':
+                break
+            if not permit.allowed(key=bool(key)):
+                continue
 
             # 按下'b',切换是否为全向移动模式,全向轮/麦轮小车可以加入全向移动模式
             if key == 'b':
@@ -164,8 +176,6 @@ if __name__ == "__main__":
                 if count > 4:
                     x = 0
                     th = 0
-                if (key == '\x03'):
-                    break
 
             # 根据速度与方向计算目标速度
             target_speed = speed * x
@@ -215,7 +225,8 @@ if __name__ == "__main__":
                 twist.angular.y = 0
                 twist.angular.z = 0
                 # (应该是可以有一个旋转的速度)
-            pub.publish(twist)  # ROS发布速度话题
+            if permit.allowed():
+                pub.publish(twist)  # ROS发布速度话题
 
     # 运行出现问题则程序终止并打印相关错误信息
     except Exception as e:
@@ -230,7 +241,8 @@ if __name__ == "__main__":
         twist.angular.x = 0
         twist.angular.y = 0
         twist.angular.z = 0
-        pub.publish(twist)
+        if permit.allowed():
+            pub.publish(twist)
 
     # 程序结束前设置终端相关属性
     termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)

@@ -52,12 +52,13 @@
 # mapping.launch                 建图
 #     mapping_mode:=gmapping(默认) / karto(轻量备选) / cartographer(首选,
 #     需 ~/cartographer_ws 编译完成) / hector
-# navigation.launch              导航(需先建好图)
+# outdoor_overlay.launch         已有一个底盘和 lift 时，叠加建图或导航，见 OUTDOOR.md。
+# navigation.launch              旧独立入口，包含底盘，禁止与自启服务叠加。
 #     map_file:=地图yaml路径(默认 turn_on_wheeltec_robot/map/third.yaml)
 #     local_planner:=teb(默认) / dwa(Jetson 负载高时切换)
 # rrt_slam.launch                rrt 自主探索建图(建图+导航同时开)
 # keyboard_teleop.launch         键盘控制(指令走 twist_mux 高优先级端)
-# joy_control.launch             手柄控制(同上,松手 0.5s 后导航自动接管)
+# joy_control.launch             手柄控制，连续动作最多 0.5 s，接管后导航不自动恢复。
 
 # ---------- 开机自启(systemd用户服务, 2026-12-13新增) ----------
 # wheeltec-joy-robot.service: 开机自动执行 自检 -> start_all_joy.launch
@@ -73,9 +74,11 @@
 #     systemctl --user start wheeltec-joy-robot    # 起
 #     journalctl --user -u wheeltec-joy-robot      # 看日志(可能需--directory)
 #   ★冲突警告: 服务运行时不要再手动跑 start_robot/start_all.launch
-#     (同名节点互挤); 需要键盘版先 systemctl --user stop 本服务。
+#     (同名节点互挤); 已运行手柄整栈时仅加 keyboard_standby.launch，不再开第二套底盘。
 #
 # ---------- 键盘控制方式(start_all.launch 弹出的合并xterm窗口) ----------
+# 默认同时启动 joy_control。手柄回中仍占用，断流并结束回中补发后才允许键盘操作。
+# 新旧键盘均须收到 /manual/keyboard_permit，锁定时按键丢弃，q 仅退出。详见 OUTDOOR.md。
 # 窗口顶部常驻同一张键位表. 焦点必须在xterm窗口内按键才有效.
 #
 # [升降柱]

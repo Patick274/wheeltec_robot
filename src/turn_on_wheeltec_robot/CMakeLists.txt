@@ -36,10 +36,16 @@ include_directories(include/${PROJECT_NAME})
 add_executable(wheeltec_robot_node src/wheeltec_robot.cpp src/Quaternion_Solution.cpp)
 target_link_libraries(wheeltec_robot_node ${catkin_LIBRARIES})
 
+install(TARGETS wheeltec_robot_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+install(DIRECTORY launch param_common costmap_common_params map urdf configuration_files
+        DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+catkin_install_python(PROGRAMS scripts/outdoor_guard.py scripts/field_check.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
+
 # Pure C++ safety policy tests; no serial port, ROS master or motor access.
 if(CATKIN_ENABLE_TESTING)
   add_executable(lift_motion_gate_test test/lift_motion_gate_test.cpp)
-  foreach(case wait_for_permit permit_timeout command_timeout feedback_timeout zero_and_cooldown tiny_command invalid_command old_process uncommanded_motion)
+  foreach(case wait_for_permit permit_timeout command_timeout feedback_timeout zero_and_cooldown tiny_command invalid_command overspeed old_process uncommanded_motion)
     add_test(NAME lift_gate_${case} COMMAND lift_motion_gate_test ${case})
   endforeach()
 endif()

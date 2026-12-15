@@ -15,8 +15,8 @@
   <node pkg="move_base" type="move_base" respawn="false" name="move_base" output="screen">
     <rosparam file="$(find turn_on_wheeltec_robot)/costmap_common_params/param_$(arg car_mode)/costmap_common_params.yaml" command="load" ns="global_costmap" />
     <rosparam file="$(find turn_on_wheeltec_robot)/costmap_common_params/param_$(arg car_mode)/costmap_common_params.yaml" command="load" ns="local_costmap" />
-    <!-- 导航速度指令发给 twist_mux 的导航输入端, 手柄推动时会被抢占 -->
-    <remap from="cmd_vel" to="cmd_vel_nav"/>
+    <!-- 与上位机 /cmd_vel_nav 分离，接管后须重新授权并给新目标。 -->
+    <remap from="cmd_vel" to="cmd_vel_planned"/>
   </node>
 
   </launch>

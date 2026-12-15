@@ -12,7 +12,7 @@
   机器人: "wheeltec 差速底盘 + kinco FD125 升降柱 + lslidar 雷达 + usb_cam 相机,ROS1 Noetic(Jetson)"
   上位机环境: "Windows/Linux 均可;Python>=3.9;唯一运行时依赖 roslibpy;不需要装 ROS"
   连接方式: "仅 roslibpy 腿(rosbridge WebSocket);rclpy 是 ROS2/DDS,连 ROS1 机器人物理上不通"
-  当前阶段: "离线搭建完成,19 项测试全绿;话题表来自机器人侧源码离线阅读,待真机自省核实"
+  当前阶段: "离线搭建完成,19 项测试全绿;话题表 2026-12-14 二次离线复读机器人侧源码更新(相机换代/twist_mux/升降新服务),仍待真机自省核实"
   注意: "本目录在 catkin 工作空间 src 下但不是 ROS 包;CATKIN_IGNORE 已置,不参与 catkin_make"
 
 # ---------- 这个软件是干什么的 ----------
@@ -23,11 +23,11 @@
     - "坐标系变换 /tf(动态)+ /tf_static(静态,latch)"
     - "电池电压 /PowerVoltage(兼作在线心跳,6s 无帧判离线)"
     - "里程计 /odom(只取 twist 线/角速度;位姿权威是 TF,不走第二条路)"
-    - "IMU /imu、轮关节 /joint_states、相机 /image_raw/compressed"
-    - "升降柱 /lift/status(latch JSON)+ /lift/position_mm + /lift/top_height_m"
+    - "IMU /imu、轮关节 /joint_states、相机 /usb_cam/image_rect(去畸变,raw Image 经 rosbridge png 压缩下发;另有 /usb_cam/image_raw 原始鱼眼)"
+    - "升降柱 /lift/status(latch JSON)+ /lift/position_mm + /lift/top_height_m + /lift/busy(latch)+ /lift/base_motion_permitted(联锁可见性)"
   上行(指令):
-    - "底盘速度 /cmd_vel(geometry_msgs/Twist,带 ttl 看门狗超时回零)"
-    - "升降柱服务 /lift/jog、/lift/move、/lift/move_top_height、/lift/enable、/lift/stop、/lift/escape_upper_limit"
+    - "底盘速度 /cmd_vel_nav(geometry_msgs/Twist,经 twist_mux 仲裁,带 ttl 看门狗超时回零)"
+    - "升降柱服务 /lift/jog、/lift/move、/lift/move_top_height、/lift/enable、/lift/stop、/lift/escape_upper_limit、/lift/home_to_lower_limit、/lift/reset_fault、/lift/reference_here、/lift/recover_to_lower_limit、/lift/update_speed_zones"
   白名单纪律: "未在机型表声明的能力词/指令一律拒绝,不猜(仿 jdyw-hx 安全闸)"
 
 # ---------- 目录与逐文件说明 ----------
@@ -81,15 +81,19 @@
   离线阅读(2026-11-10, PHM/src 机器人侧工作空间):
     "turn_on_wheeltec_robot/src/wheeltec_robot.cpp": "/PowerVoltage(Float32)、/odom(Odometry)、/imu(Imu)、/lift/base_motion_request(UInt64)"
     "turn_on_wheeltec_robot/launch/robot_model_visualization.launch": "robot_description 参数 + robot_state_publisher → /tf、/tf_static、/joint_states;senior_wheeltec 车型的 static_transform_publisher(base_link→laser)"
-    "kinco_lift_control/scripts/lift_node.py": "/lift/status(latch String JSON)、position_mm、top_height_m、base_motion_permit 等 6 话题 + 14 服务"
-    "kinco_lift_control/srv/": "JogLift/MoveLift/MoveTopHeight 字段定义(其余升降服务用 std_srvs)"
-    "usb_cam/launch": "/image_raw/compressed(sensor_msgs/CompressedImage,remap 自 usb_cam)"
+    "kinco_lift_control/scripts/lift_node.py": "/lift/status(latch String JSON)、position_mm、top_height_m、busy、base_motion_permitted、base_motion_permit 等话题 + 18 服务"
+    "kinco_lift_control/srv/": "JogLift/MoveLift/MoveTopHeight/UpdateSpeedZones 字段定义(其余升降服务用 std_srvs)"
+  二次复读(2026-12-14, 同一工作空间, 核对 11-10 之后的机器人侧改动):
+    "usb_cam/scripts/fisheye_cam.py + launch/wheeltec_cam.launch": "相机 12-07 换代:fisheye_cam 一体节点(cv2 直采+去畸变,ns=usb_cam)发 raw sensor_msgs/Image,无 image_transport 压缩变体;/usb_cam/image_rect(去畸变)+/usb_cam/image_raw(原始,可选)"
+    "turn_on_wheeltec_robot/launch/include/base_serial.launch + wheeltec_joy_control/config/twist_mux.yaml": "/cmd_vel 归 twist_mux 独占输出;输入 /cmd_vel_teleop(手柄,优先级100)+/cmd_vel_nav(导航/上位机,优先级10);上位机速度指令改发 /cmd_vel_nav"
+    "kinco_lift_control/scripts/lift_node.py(增量)": "12-03 新增 /lift/update_speed_zones(UpdateSpeedZones.srv 速度区热更新);12-10 新增 /lift/home_to_lower_limit(受监督收回,quick_home 核心)"
   待真机核实: "按 docs/onboarding.md §二跑 verify_wheeltec_03.py 对账;全 ✓ 后删 _topics.py 头部的待核实段"
 
 # ---------- 真机注意事项(离线阅读已观察到) ----------
 注意事项:
-  升降底盘联锁: "底盘节点在升降未给 /lift/base_motion_permit 时强制零速(发速度≠底盘会动;动不了先查 /lift/status——安全特性不是故障)"
-  twist_mux 仲裁: "/cmd_vel 前串了 twist_mux,手柄 cmd_vel_teleop 优先级最高——摇杆在用时上位机速度指令被压制"
+  升降底盘联锁: "底盘节点在升降未给 /lift/base_motion_permit 时强制零速(发速度≠底盘会动;动不了先查 /lift/base_motion_permitted——安全特性不是故障)"
+  twist_mux 仲裁: "12-09 起 /cmd_vel 是 twist_mux 独占输出(手柄 teleop 优先级100 > 导航 nav 10);上位机直发 /cmd_vel 会与 mux 输出打架,必须发 /cmd_vel_nav;摇杆在用时本链路被压制,松手 0.5s 自动恢复"
+  相机 raw 带宽: "12-07 后相机是 raw sensor_msgs/Image(1024×768 bgr8≈2.25MB/帧);不经压缩直推 rosbridge 会爆(JSON+base64 再膨胀),必须订阅时带 compression=png(rosbridge 以 CompressedImage 形态下发,parse_camera 按 format 分派 jpeg/png)"
   启动默认只读: "升降柱必须先 /lift/enable 才能动(机器人侧安全设计)"
   lift_status 形态: "std_msgs/String 承载 latch JSON;字段集以 lift_node.py 的 publish() 为准,本侧 dict 透传不逐字段建模(机器人加字段自动可见)"
   rosbridge uint8: "uint8[] 经 rosbridge 编成 base64,parser 必须还原(as_bytes)"
@@ -98,7 +102,8 @@
 # ---------- 待办与回填清单 ----------
 待办:
   - "上机:改 robots.json 的 endpoint 为真机地址(当前占位 ws://192.168.1.100:9090,实测该地址有 TCP 监听但不是 rosbridge)"
-  - "上机:跑 scripts/verify_wheeltec_03.py 对账话题表,全 ✓ 后删 _topics.py 待核实标注"
+  - "上机:跑 scripts/verify_wheeltec_03.py 对账话题表(注意同步对账 12-14 新增项),全 ✓ 后删 _topics.py 待核实标注"
+  - "上机:确认机器人侧 rosbridge 版本支持 png 压缩订阅(raw Image 实际下发形态/带宽),不支持则回退机器人侧加 image_transport republish"
   - "回填:_service.py VELOCITY_LINEAR_MAX/ANGULAR_MAX(注意机器人侧 100rpm 升降联锁限速,m/s 待实测;现按 jdyw_02 保守值 0.3/0.5 暂填)"
   - "回填:_service.py BATTERY_EMPTY_V/FULL_V(24V 电池按 7S 锂电暂填 21.0–29.4;对照 /PowerVoltage 满充/放空读数核实)"
   - "若真机自省发现 action 服务端:族 _worker.RobotLink.send_command 补 action kind 后再进 COMMANDS"

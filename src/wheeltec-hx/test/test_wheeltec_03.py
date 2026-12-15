@@ -135,6 +135,8 @@ def test_every_topic_cap_decodes():
         "lift_status": {"data": "{}"},
         "lift_position_mm": {"data": 0.0},
         "lift_top_height_m": {"data": 0.0},
+        "lift_busy": {"data": False},
+        "lift_base_permitted": {"data": True},
     }
     for pipe, caps in TOPICS.items():
         for cap in caps:

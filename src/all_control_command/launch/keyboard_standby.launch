@@ -1,0 +1,7 @@
+<launch>
+  <!-- 仅打开键盘窗口，复用同一 master 的手柄控制、底盘和升降节点。 -->
+  <node pkg="kinco_lift_control" type="combined_keyboard.py" name="combined_keyboard"
+        launch-prefix="xterm -T 键盘控制 -fa Monospace -fs 12 -e">
+    <rosparam command="load" file="$(find all_control_command)/config/base_speeds.yaml"/>
+  </node>
+</launch>

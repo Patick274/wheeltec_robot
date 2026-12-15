@@ -2,7 +2,7 @@
   <arg name="keyboard" default="true"/>
   <arg name="lift_config" default="$(find kinco_lift_control)/config/lift.yaml"/>
   <!-- ============================================================
-    一键总启动: 底盘 + 升降柱CAN节点 + 合并键盘
+    一键总启动: 底盘 + 升降柱CAN节点 + 手柄优先、键盘候补
 
     用法(二选一):
       cd ~/wheeltec_robot/src/all_control_command/launch && roslaunch start_all.launch
@@ -14,7 +14,7 @@
                   (升降: 先按c确认坐标, 再按空格使能, 方向键升降)
 
     注意:
-    1. 合并键盘独占xterm终端。受监督收回时keyboard:=false,
+    1. 合并键盘独占xterm终端。受监督收回时keyboard:=false，同时关闭两个人工入口，
        保持底盘和lift节点运行,不用关闭整个launch再另开CAN主站。
     2. 运行前确保 can0 已UP. 若未UP先执行一次:
          sudo ip link set can0 type can bitrate 500000 restart-ms 0
@@ -39,10 +39,10 @@
   <!-- 3. 合并键盘(升降+底盘同窗口): 键盘必须独占xterm窗口读按键
        升降: 方向键升降, c确认坐标, 空格使能, ESC停
        底盘: u i o/j k l/m , .移动, k停, 1/2调速 -> /cmd_vel_teleop进twist_mux -->
-  <node pkg="kinco_lift_control" type="combined_keyboard.py" name="combined_keyboard"
-        if="$(arg keyboard)" launch-prefix="xterm -T 键盘控制 -fa Monospace -fs 12 -e">
-    <rosparam command="load" file="$(find all_control_command)/config/base_speeds.yaml"/>
-  </node>
+  <group if="$(arg keyboard)">
+    <include file="$(find wheeltec_joy)/launch/joy_control.launch"/>
+    <include file="$(find all_control_command)/launch/keyboard_standby.launch"/>
+  </group>
   <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"/>
 
 </launch>

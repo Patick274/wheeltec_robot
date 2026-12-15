@@ -38,7 +38,7 @@ def ros_stubs(params):
     modules = {'rospy': rospy}
     groups = {
         'geometry_msgs.msg': ['Twist'], 'nav_msgs.msg': ['Odometry'],
-        'std_msgs.msg': ['Bool', 'Float64', 'Int8', 'String', 'UInt64'],
+        'std_msgs.msg': ['Bool', 'Float64', 'Int8', 'String', 'UInt64', 'Time'],
         'std_srvs.srv': ['SetBool', 'SetBoolResponse', 'Trigger', 'TriggerResponse'],
         'kinco_lift_control.srv': ['MoveLift', 'MoveLiftResponse', 'JogLift', 'JogLiftResponse',
                                  'MoveTopHeight', 'MoveTopHeightResponse',
@@ -67,6 +67,14 @@ def load_script(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def grant_keyboard(node, stamp=1000000000, age=0):
+    msg = Message(Mock())
+    msg.data.to_nsec.return_value = stamp
+    node.permit.ros.Time = Mock()
+    node.permit.ros.Time.now.return_value.to_nsec.return_value = stamp + age
+    node.permit.receive(msg)
 
 
 class NodeWiringTests(unittest.TestCase):
@@ -207,6 +215,7 @@ class KeyboardClientTests(unittest.TestCase):
         self.module_patch = patch.dict(sys.modules, modules)
         self.module_patch.start()
         self.client = load_script('lift_keyboard').LiftKeyboard()
+        grant_keyboard(self.client)
 
     def tearDown(self):
         self.module_patch.stop()
@@ -231,6 +240,18 @@ class KeyboardClientTests(unittest.TestCase):
         self.client.status_time -= 1
         self.client.action('up')
         self.assertEqual(self.client.direction, 0)
+
+    def test_revoke_during_resume_prevents_second_service(self):
+        self.status(enabled=False)
+        def revoke():
+            grant_keyboard(self.client, 0)
+            return Response()
+        self.client.reanchor.side_effect = revoke
+        self.client.action('resume')
+        self.client.confirm.assert_not_called()
+        self.client.pub.publish.reset_mock()
+        self.client.publish_current()
+        self.client.pub.publish.assert_not_called()
 
     def test_enable_and_confirmation_are_explicit(self):
         self.status(enabled=False)

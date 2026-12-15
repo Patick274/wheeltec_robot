@@ -57,6 +57,7 @@ class DynamicConfigTests(unittest.TestCase):
 
     def test_base_speed_bounds_and_invalid_reconfigure(self):
         node = wiring.load_script('combined_keyboard').CombinedKeyboard()
+        wiring.grant_keyboard(node)
         for _ in range(35):
             node.action(('speed', 1.1))
         self.assertEqual((node.speed, node.turn), (1.0, 2.0))
@@ -66,10 +67,96 @@ class DynamicConfigTests(unittest.TestCase):
             node.action(('speed', 0.9))
         self.assertEqual((node.speed, node.turn), (0.01, 0.01))
 
+    def test_idle_is_silent_but_explicit_stop_still_takes_over(self):
+        module = wiring.load_script('combined_keyboard')
+        module.Twist = Mock
+        node = module.CombinedKeyboard()
+        wiring.grant_keyboard(node)
+        node.publish_base()
+        node.base_pub.publish.assert_not_called()
+        node.action(('base_stop',))
+        node.publish_base()
+        node.base_pub.publish.assert_called_once()
+        node.action(('move', 1, 0))
+        node.publish_base()
+        node.last_move = None
+        node.publish_base()
+        node.publish_base()
+        self.assertEqual(node.base_pub.publish.call_count, 3)
+        self.assertEqual(node.base_pub.publish.call_args.args[0].linear.x, 0)
+
+    def test_standby_blocks_keyboard_motion_services_and_idle_zeros(self):
+        module = wiring.load_script('combined_keyboard')
+        module.Twist = Mock
+        node = module.CombinedKeyboard()
+        node.status_time = module.time.monotonic()
+        for key in [('move',1,0), ('speed',1.1), 'enable','resume','confirm','up','stop']:
+            node.action(key)
+        node.publish_base()
+        node.publish_lift()
+        self.assertFalse(node.action('quit'))
+        for service in (node.enable, node.confirm, node.reanchor, node.halt):
+            service.assert_not_called()
+        node.base_pub.publish.assert_not_called()
+        node.lift_pub.publish.assert_not_called()
+        self.assertEqual(node.speed, .15)
+
+    def test_gamepad_takeover_clears_keyboard_and_blocks_auto_repeat(self):
+        module = wiring.load_script('combined_keyboard')
+        module.Twist = Mock
+        node = module.CombinedKeyboard()
+        with patch.object(module.time, 'monotonic', return_value=1.) as clock:
+            wiring.grant_keyboard(node)
+            node.status_cb(wiring.Message('{"enabled":true,"control_mode":3}'))
+            node.action(('move',1,0))
+            node.action('up')
+            node.publish_base()
+            node.publish_lift()
+            self.assertEqual(node.lift_pub.publish.call_args.args[0].data, 1)
+            self.assertGreater(node.control_speed, 0)
+            wiring.grant_keyboard(node, 0)
+            node.publish_base()
+            node.publish_lift()
+            self.assertEqual(node.base_pub.publish.call_args.args[0].linear.x, 0)
+            self.assertEqual(node.lift_pub.publish.call_args.args[0].data, 0)
+            self.assertIsNone(node.last_move)
+            self.assertIsNone(node.last_arrow)
+            node.base_pub.publish.reset_mock()
+            node.lift_pub.publish.reset_mock()
+            node.action(('move',1,0))
+            for i in range(1, 10):
+                clock.return_value += .1
+                wiring.grant_keyboard(node, 1000000000 + i*100000000)
+                node.action(('move',1,0))
+                node.publish_base()
+                node.publish_lift()
+            node.base_pub.publish.assert_not_called()
+            node.lift_pub.publish.assert_not_called()
+            clock.return_value += .6
+            wiring.grant_keyboard(node, 2500000000)
+            node.publish_base()
+            node.base_pub.publish.assert_not_called()
+            node.action(('move',1,0))
+            node.publish_base()
+            self.assertGreater(node.control_speed, 0)
+
+    def test_lease_loss_stale_replay_and_future_pulses_lock_keyboard(self):
+        module = wiring.load_script('combined_keyboard')
+        node = module.CombinedKeyboard()
+        with patch.object(module.time, 'monotonic', return_value=1.) as clock:
+            wiring.grant_keyboard(node)
+            self.assertTrue(node.permit.allowed())
+            clock.return_value += .16
+            self.assertFalse(node.permit.allowed())
+            for stamp, age in [(1000000000,0),(1200000000,180000000),(1400000000,-1)]:
+                wiring.grant_keyboard(node, stamp, age)
+                self.assertFalse(node.permit.allowed())
+
     def test_stop_immediately_clears_ramp_before_service(self):
         module = wiring.load_script('combined_keyboard')
         module.Twist = Mock
         node = module.CombinedKeyboard()
+        wiring.grant_keyboard(node)
         node.action(('move', 1, 1))
         for _ in range(4):
             node.publish_base()

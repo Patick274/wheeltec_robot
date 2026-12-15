@@ -1,0 +1,13 @@
+<launch>
+  <!-- Standalone capture. Never start a second camera instance for the same device. -->
+  <arg name="device" default="/dev/wheeltec_camera"/>
+  <arg name="directory" default="$(env HOME)/camera_calib_images"/>
+  <include file="$(find usb_cam)/launch/wheeltec_cam.launch">
+    <arg name="device" value="$(arg device)"/>
+    <arg name="raw_width" value="0"/>
+    <arg name="publish_raw" value="true"/>
+  </include>
+  <node name="calibrate_capture" ns="usb_cam" pkg="usb_cam" type="calibrate_capture.py" output="screen" required="true">
+    <param name="directory" value="$(arg directory)"/>
+  </node>
+</launch>

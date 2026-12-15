@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""ROS1 只记录和读取。无运动发布器、服务请求或设备控制。"""
+import argparse
+import json
+import math
+from pathlib import Path
+import subprocess
+import time
+
+TOPICS = ('/joy', '/manual/keyboard_permit', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
+          '/cmd_vel_planned', '/cmd_vel_nav', '/cmd_vel_nav_checked', '/cmd_vel',
+          '/lift/status', '/lift/keyboard_command', '/lift/base_motion_permit',
+          '/outdoor_guard/state', '/move_base/status', '/move_base/cancel',
+          '/tf', '/tf_static', '/usb_cam/camera_info')
+
+
+def stop_window(samples, event):
+    """(bag time, cumulative planar odom distance, motion indicator), first stable dwell."""
+    before = [row for row in samples if row[0] <= event]
+    if not before:
+        return None
+    previous, origin, speed = before[-1]
+    if event-previous > .2 or not math.isfinite(speed) or speed <= .01:
+        return None
+    stopped = None
+    for stamp, distance, speed in samples:
+        if stamp <= event:
+            continue
+        if not 0 < stamp-previous <= .2 or not all(map(math.isfinite, (distance,speed))):
+            return None
+        previous = stamp
+        if speed > .01:
+            stopped = None
+        elif stopped is None:
+            stopped = (stamp, distance)
+        elif stamp-stopped[0] >= .5:
+            return {'delay_s': stopped[0]-event, 'travel_m': stopped[1]-origin,
+                    'dwell_confirmed_s': stamp-event}
+    return None
+
+
+def summarize(records, event_offset):
+    stats, last, stamps = {}, {}, {}
+    odom, commands, states = [], [], []
+    start, end, previous, distance = None, None, None, 0.
+    for topic, msg, t in records:
+        if start is None:
+            start = t
+        end = t
+        row = stats.setdefault(topic, dict(count=0, max_gap_s=0., nonadvancing_stamp=0,
+                                           start_gap_s=t-start, stamp_outside_200ms=0))
+        row['count'] += 1
+        row['max_gap_s'] = max(row['max_gap_s'], t-last.get(topic, t))
+        last[topic] = t
+        if hasattr(msg, 'header'):
+            stamp = msg.header.stamp.to_sec()
+            if not math.isfinite(stamp) or stamp <= stamps.get(topic, 0):
+                row['nonadvancing_stamp'] += 1
+            if not 0 <= t-stamp <= .2:
+                row['stamp_outside_200ms'] += 1
+            stamps[topic] = stamp
+        if topic == '/odom':
+            p, v = msg.pose.pose.position, msg.twist.twist
+            if previous is not None:
+                distance += math.hypot(p.x-previous[0], p.y-previous[1])
+            previous = (p.x, p.y)
+            # Independent thresholds: 0.01 m/s translation and 0.02 rad/s rotation.
+            speed = max(math.hypot(v.linear.x, v.linear.y), abs(v.angular.z)*.5)
+            if not math.isfinite(v.angular.z):
+                speed = math.inf
+            odom.append((t, distance, speed))
+        elif topic == '/cmd_vel':
+            commands.append((t, msg.linear.x == msg.linear.y == msg.angular.z == 0))
+        elif topic == '/outdoor_guard/state':
+            states.append((t-start, msg.data))
+    event = None if event_offset is None or start is None else start + event_offset
+    for topic, row in stats.items():
+        row['end_gap_s'] = end - last[topic]
+    feedback = stats.get('/odom', {})
+    valid = not (feedback.get('nonadvancing_stamp') or feedback.get('stamp_outside_200ms'))
+    stop = stop_window(odom, event) if valid and event is not None else None
+    delay = None if event is None else next((t-event for t,zero in commands if t >= event and zero), None)
+    restart = None if delay is None else next(
+        (t-event for t,zero in commands if t-event >= delay and not zero), None)
+    return dict(topics=stats, guard=states, event_offset_s=event_offset,
+                first_zero_delay_s=delay, nonzero_after_zero_delay_s=restart,
+                stop=stop, missing=[t for t in TOPICS if t not in stats],
+                note='Bag receipt times. Null means insufficient evidence. Odom is not a physical stop measurement.')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='mode', required=True)
+    rec = sub.add_parser('record')
+    rec.add_argument('--seconds', type=int, default=60)
+    rec.add_argument('--dir', type=Path, default=Path.home()/'phm_trials')
+    rec.add_argument('--rect', action='store_true')
+    audit = sub.add_parser('audit')
+    audit.add_argument('bag', type=Path)
+    audit.add_argument('--event', type=float, help='seconds from first monitored record')
+    args = p.parse_args()
+    if args.mode == 'record':
+        if not 1 <= args.seconds <= 600:
+            p.error('Duration must be 1..600 seconds')
+        folder = args.dir / time.strftime('%Y%m%d_%H%M%S')
+        folder.mkdir(parents=True, exist_ok=False)
+        topics = list(TOPICS) + (['/usb_cam/image_rect'] if args.rect else [])
+        print('Recording only:', folder, flush=True)
+        subprocess.run(['rosbag','record','--duration='+str(args.seconds),
+                        '-O',str(folder/'trial.bag'), *topics], check=True)
+    else:
+        import rosbag
+        if args.event is not None and not 0 <= args.event < math.inf:
+            p.error('Bad event offset')
+        with rosbag.Bag(str(args.bag), 'r') as bag:
+            report = summarize(((topic,msg,t.to_sec()) for topic,msg,t in
+                                bag.read_messages(topics=list(TOPICS))), args.event)
+        print(json.dumps(report, indent=2, allow_nan=False))
+
+
+if __name__ == '__main__':
+    main()

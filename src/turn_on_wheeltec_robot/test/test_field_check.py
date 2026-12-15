@@ -1,0 +1,53 @@
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+
+
+class StopReport(unittest.TestCase):
+    def test_tail_loss_and_commands_after_zero(self):
+        from field_check import summarize
+        def command(x):
+            return NS(linear=NS(x=x, y=0), angular=NS(z=0))
+        report = summarize([('/scan', NS(), 10.), ('/cmd_vel', command(0), 10.25),
+                            ('/cmd_vel', command(.1), 11.)], .125)
+        self.assertEqual(report['topics']['/scan']['end_gap_s'], 1.)
+        self.assertEqual(report['first_zero_delay_s'], .125)
+        self.assertEqual(report['nonzero_after_zero_delay_s'], .875)
+        self.assertIsNone(report['stop'])
+
+    def test_stale_or_future_odom_is_inconclusive(self):
+        from field_check import summarize
+        def sequence(offset):
+            for i in range(10):
+                t = 100 + i / 10
+                v = NS(linear=NS(x=.1 if not i else 0, y=0), angular=NS(z=0))
+                yield '/odom', NS(header=NS(stamp=NS(to_sec=lambda: t+offset)),
+                                  pose=NS(pose=NS(position=NS(x=0, y=0))),
+                                  twist=NS(twist=v)), t
+        self.assertIsNotNone(summarize(sequence(0), .02)['stop'])
+        for offset in (-1., .5):
+            self.assertIsNone(summarize(sequence(offset), .02)['stop'])
+
+    def test_motion_to_dwell(self):
+        from field_check import stop_window
+        result = stop_window([(0,0.,.2),(.1,.02,.2),(.2,.03,0),(.3,.03,0),(.4,.03,0),(.5,.03,0),
+                              (.6,.03,0),(.7,.03,0),(.8,.03,0)], 0)
+        self.assertAlmostEqual(result['delay_s'], .2)
+        self.assertAlmostEqual(result['travel_m'], .03)
+
+    def test_missing_or_restarted_feedback(self):
+        from field_check import stop_window
+        for seq in [[], [(0,0,.3)], [(0,0,.3),(.1,.02,0),(.9,.02,0)],
+                    [(0,0,0),(.1,0,0)], [(0,0,.3),(.1,.01,0),(.2,.03,.3)]]:
+            self.assertIsNone(stop_window(seq, 0))
+
+    def test_scan_arrival_and_stamp_are_separate(self):
+        from field_check import summarize
+        s = NS(header=NS(stamp=NS(to_sec=lambda: 9.95)))
+        report = summarize([('/scan',s,10.),('/scan',s,10.1),('/scan',s,10.5)], None)
+        self.assertEqual(report['topics']['/scan']['nonadvancing_stamp'], 2)
+        self.assertAlmostEqual(report['topics']['/scan']['max_gap_s'],.4)
+        self.assertIsNone(report['stop'])

@@ -25,7 +25,14 @@ ros::Publisher g_pub;
 static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
                            const sensor_msgs::LaserScan &msg2)
 {
-  if (msg1.ranges.empty() || msg2.ranges.empty())
+  const auto usable = [](const sensor_msgs::LaserScan &s) {
+    return s.ranges.size() > 1 && std::isfinite(s.angle_increment) && s.angle_increment != 0
+        && std::isfinite(s.angle_min) && std::isfinite(s.angle_max)
+        && std::any_of(s.ranges.begin(), s.ranges.end(), [&](float r) {
+             return std::isfinite(r) && r >= s.range_min && r <= s.range_max;
+           });
+  };
+  if (!usable(msg1) || !usable(msg2))
     return;
 
   double angle_min = msg1.angle_min;
@@ -51,7 +58,7 @@ static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
   auto project = [&](const sensor_msgs::LaserScan &scan, double rotate, double xoff, double yoff) {
     for (size_t i = 0; i < scan.ranges.size(); i++) {
       float r = scan.ranges[i];
-      if (!std::isfinite(r))
+      if (!std::isfinite(r) || r < scan.range_min || r > scan.range_max)
         continue;
       double a = scan.angle_min + scan.angle_increment * i;
       double x = r * cos(a);
@@ -63,7 +70,7 @@ static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
       int idx = (int)round((ang - angle_min) / angle_increment);
       if (idx >= 0 && idx < (int)node_count && range < scan_msg.ranges[idx]) {
         scan_msg.ranges[idx] = (float)range;
-        scan_msg.intensities[idx] = scan.intensities[i];
+        scan_msg.intensities[idx] = i < scan.intensities.size() ? scan.intensities[i] : 0.0f;
       }
     }
   };
@@ -77,19 +84,27 @@ static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
 static void scan1Cb(const sensor_msgs::LaserScan::ConstPtr &msg)
 {
   boost::lock_guard<boost::mutex> lock(g_mutex);
+  if (!g_scan1.ranges.empty() && msg->header.stamp <= g_scan1.header.stamp) return;
   g_scan1 = *msg;
   g_have_scan1 = true;
   if (g_have_scan2)
+  {
+    g_have_scan1 = g_have_scan2 = false;
     fuseAndPublish(g_scan1, g_scan2);
+  }
 }
 
 static void scan2Cb(const sensor_msgs::LaserScan::ConstPtr &msg)
 {
   boost::lock_guard<boost::mutex> lock(g_mutex);
+  if (!g_scan2.ranges.empty() && msg->header.stamp <= g_scan2.header.stamp) return;
   g_scan2 = *msg;
   g_have_scan2 = true;
   if (g_have_scan1)
+  {
+    g_have_scan1 = g_have_scan2 = false;
     fuseAndPublish(g_scan1, g_scan2);
+  }
 }
 
 int main(int argc, char **argv)

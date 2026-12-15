@@ -17,6 +17,8 @@
   <build_depend>joy</build_depend>
   
   <run_depend>roscpp</run_depend>
+  <run_depend>rospy</run_depend>
+  <run_depend>kinco_lift_control</run_depend>
   <run_depend>geometry_msgs</run_depend>
   <run_depend>joy</run_depend>
   <run_depend>kobuki_safety_controller</run_depend>

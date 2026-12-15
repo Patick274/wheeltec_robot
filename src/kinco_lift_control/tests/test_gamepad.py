@@ -8,6 +8,16 @@ from test_chassis_gate import run_compiler_process
 
 
 class GamepadTests(unittest.TestCase):
+    def test_standby_reuses_one_controller_and_home_excludes_both(self):
+        launch = Path(__file__).resolve().parents[2] / 'all_control_command/launch'
+        main = ET.parse(launch / 'start_all.launch')
+        group = main.find("group[@if='$(arg keyboard)']")
+        self.assertEqual([Path(i.get('file')).name for i in group.findall('include')],
+                         ['joy_control.launch', 'keyboard_standby.launch'])
+        standby = ET.parse(launch / 'keyboard_standby.launch')
+        self.assertEqual([n.get('type') for n in standby.iter('node')], ['combined_keyboard.py'])
+        self.assertFalse(list(standby.iter('include')))
+
     def test_driver_and_preflight_use_same_gamepad(self):
         src = Path(__file__).resolve().parents[2]
         launch = ET.parse(src / 'wheeltec_joy_control/launch/joy_data.launch')
@@ -33,7 +43,7 @@ class GamepadTests(unittest.TestCase):
             self.skipTest('Needs g++ and wheeltec_joy.')
         with tempfile.TemporaryDirectory() as tmp:
             for header in ('ros/ros.h', 'geometry_msgs/Twist.h', 'sensor_msgs/Joy.h',
-                           'std_msgs/Int8.h', 'std_srvs/SetBool.h', 'std_srvs/Trigger.h'):
+                           'std_msgs/Int8.h', 'std_msgs/Time.h', 'std_srvs/SetBool.h', 'std_srvs/Trigger.h'):
                 path = Path(tmp) / header
                 path.parent.mkdir(exist_ok=True)
                 path.touch()
@@ -44,8 +54,8 @@ class GamepadTests(unittest.TestCase):
                                            'joy_callbacks.cpp', '-o', exe], cwd=folder,
                                           capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            for case in ('edge', 'short', 'nan', 'late', 'reconnect', 'startup', 'halt', 'neutral',
-                         'enable_neutral', 'held_enable', 'release', 'conflicting', 'disconnect'):
+            for case in ('ownership', 'edge', 'short', 'nan', 'late', 'reconnect', 'startup', 'halt', 'neutral',
+                         'enable_neutral', 'held_enable', 'release', 'conflicting', 'disconnect', 'repeat'):
                 with self.subTest(case=case):
                     result = run_compiler_process([exe, case], env=env)
                     self.assertEqual(result.returncode, 0)

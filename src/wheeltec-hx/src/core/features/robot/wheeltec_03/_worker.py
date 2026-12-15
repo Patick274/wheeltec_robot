@@ -141,17 +141,33 @@ def parse_lift_scalar(cap: str, msg):
     return {"kind": "telemetry", "fields": {cap: float(value)}}, b""
 
 
-def parse_camera(cap: str, msg):
-    """/image_raw/compressed（sensor_msgs/CompressedImage）→ JPEG 字节。
+def parse_lift_bool(cap: str, msg):
+    """/lift/busy 与 /lift/base_motion_permitted（std_msgs/Bool）→ 遥测字段。"""
+    value = _field(msg, "data")
+    if value is None:
+        return None
+    return {"kind": "telemetry", "fields": {cap: bool(value)}}, b""
 
-    只抽负载不解码（"不显示不解码"）；format 不是 jpeg 的丢帧+一次性告警
-    （边界：出现真实 png 压缩话题时再扩）。
+
+def parse_camera(cap: str, msg):
+    """相机帧 → 编码字节（不解码，"不显示不解码"）。
+
+    两种入口形态（都带 format 字段，按值分派）：
+    - sensor_msgs/CompressedImage 原生话题：format 含 jpeg → JPEG 字节；
+    - raw sensor_msgs/Image + rosbridge png 压缩订阅（本机型 12-07 后的
+      实际形态）：rosbridge 把 Image 转成 CompressedImage 形态的 dict
+      下发，format 类似 "bgr8; png compressed bgr8" → PNG 字节。
+    其他 format 丢帧 + 一次性告警。
     """
     fmt = str(_field(msg, "format") or "").lower()
-    if "jpeg" not in fmt and "jpg" not in fmt:
+    if "jpeg" in fmt or "jpg" in fmt:
+        encoding = "jpeg"
+    elif "png" in fmt:
+        encoding = "png"
+    else:
         if fmt not in _seen_unknown:
             _seen_unknown.add(fmt)
-            logger.warning("parse_camera: 非 JPEG 格式 %r（丢帧）", fmt)
+            logger.warning("parse_camera: 未支持的压缩格式 %r（丢帧）", fmt)
         return None
     raw = as_bytes(_field(msg, "data"))
     header = _field(msg, "header") or {}
@@ -159,7 +175,7 @@ def parse_camera(cap: str, msg):
     sec = stamp.get("sec", 0) if isinstance(stamp, dict) else 0
     nsec = stamp.get("nanosec", stamp.get("nsec", 0)) \
         if isinstance(stamp, dict) else 0
-    return ({"kind": "camera", "channel": cap, "encoding": "jpeg",
+    return ({"kind": "camera", "channel": cap, "encoding": encoding,
              "ts_ms": int(sec) * 1000 + int(nsec) // 1_000_000},
             raw)
 
@@ -175,6 +191,8 @@ _TELEMETRY_PARSERS = {
     "lift_status": parse_lift_status,
     "lift_position_mm": parse_lift_scalar,
     "lift_top_height_m": parse_lift_scalar,
+    "lift_busy": parse_lift_bool,
+    "lift_base_permitted": parse_lift_bool,
 }
 
 _PIPE_PARSERS = {

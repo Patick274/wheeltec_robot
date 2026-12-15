@@ -62,6 +62,7 @@ install(TARGETS ${PROJECT_NAME}_node ${PROJECT_NAME}
 
 catkin_install_python(PROGRAMS
   scripts/fisheye_cam.py scripts/fisheye_rectify.py
+  scripts/calibrate_fisheye.py scripts/calibrate_capture.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 install(DIRECTORY config rviz DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})

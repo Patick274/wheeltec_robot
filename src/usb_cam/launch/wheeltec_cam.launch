@@ -1,5 +1,5 @@
 <launch>
-  <!-- 相机链路一键启动: fisheye_cam(8MP采集+去畸变一体, ~10fps) + TF -->
+  <!-- 相机链路一键启动: fisheye_cam(8MP采集+去畸变一体, ~10fps) -->
   <!-- 用法: roslaunch usb_cam wheeltec_cam.launch -->
   <!-- 显示: rosrun rviz rviz -d $(rospack find usb_cam)/rviz/wheeltec_cam.rviz -->
   <!-- 默认保留预览配置；细节比较可用 out_width:=1440 out_height:=1080
@@ -24,5 +24,8 @@
     <param name="publish_raw" type="bool" value="$(arg publish_raw)" />
     <param name="raw_width" type="int" value="$(arg raw_width)" />
   </node>
-  <node name="usb_cam_tf" pkg="tf2_ros" type="static_transform_publisher" args="0 0 0 0 0 0 1 map usb_cam"/>
+  <!-- 默认不发布未测量的外参。只允许引用相机相对刚性安装件的实测变换。 -->
+  <arg name="mount_tf" default=""/>
+  <node unless="$(eval arg('mount_tf') == '')" name="usb_cam_tf" pkg="tf2_ros"
+        type="static_transform_publisher" args="$(arg mount_tf) usb_cam"/>
 </launch>

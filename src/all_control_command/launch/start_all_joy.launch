@@ -10,14 +10,13 @@
     手柄键位(可在 wheeltec_joy/launch/joy_control.launch 改):
       左摇杆 = 底盘移动, 右摇杆 = 速度0~2倍调速
       A/B = 普通转向/麦轮平移
-      十字键上/下 = 升降 升/降(按住动松手停)
+      十字键上/下 = 升降 升/降，底盘与升降单次动作最长 0.5 s，需回中再操作
       Y = 确认坐标(先在下限位按) -> X = 使能
       LB = 悬空快速恢复, RB = 升降停止
 
     注意:
-    1. 本launch不启动合并键盘。键盘与手柄同时操作会互相覆盖
-       /lift/keyboard_command 与 /cmd_vel_teleop, 二选一。
-       需要键盘请改用 start_all.launch (alias start_robot)。
+    1. 本launch不启动图形窗口。需要候补键盘时，同一 master 只加
+       keyboard_standby.launch，不要另开 start_all.launch。
     2. 手柄接收器需先插好, 设备为 /dev/input/wheeltec_gamepad。
        joy_node打不开设备会每秒重试, 插上后自动恢复, 不用重启launch。
     3. 运行前确保 can0 已UP (同 start_all, 见该文件注释)。

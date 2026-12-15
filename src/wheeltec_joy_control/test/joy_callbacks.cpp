@@ -25,6 +25,8 @@ struct Time {
 };
 using SteadyTime=Time;
 }
+namespace std_msgs { struct Time {ros::Time data{0};}; }
+static double keyboard_permit=-1;
 namespace sensor_msgs {
 struct Joy {
   using ConstPtr=std::shared_ptr<const Joy>;
@@ -42,6 +44,7 @@ static double speed=0;
 namespace ros {
 struct Subscriber {};
 struct Publisher {
+  void publish(std_msgs::Time v){keyboard_permit=v.data.toSec();}
   void publish(geometry_msgs::Twist v){speed=v.linear.x;}
   void publish(std_msgs::Int8 v){direction=v.data; if(!v.data) ++neutrals;}
 };
@@ -85,6 +88,30 @@ int main(int argc,char** argv) {
     send(std::make_shared<sensor_msgs::Joy>(msg));
     tick();
   };
+  if(name=="ownership"){
+    tick();
+    if(keyboard_permit!=0) return 1;
+    clock_s+=.6; tick();
+    if(keyboard_permit!=clock_s) return 2;
+    // A neutral controller owns both channels before the next timer tick.
+    msg.header.stamp=ros::Time::now();
+    send(std::make_shared<sensor_msgs::Joy>(msg));
+    if(keyboard_permit!=0) return 3;
+    msg.axes[1]=1; clock_s+=.05; frame();
+    if(speed!=0) return 7;
+    clock_s+=.25; frame();
+    if(speed!=0) return 8;
+    msg.axes[1]=0;
+    for(int i=0;i<25;i++){clock_s+=.05; frame(); if(keyboard_permit!=0) return 4;}
+    msg.axes[7]=1; frame();
+    if(direction!=1) return 9;
+    clock_s+=.51; tick();
+    if(keyboard_permit!=0 || direction!=0) return 5;
+    clock_s+=.55; tick();
+    if(keyboard_permit!=clock_s) return 6;
+    msg.axes.clear(); frame();
+    return keyboard_permit!=0;
+  }
   if(name=="startup"){
     msg.axes[1]=1; msg.axes[7]=1; msg.buttons[2]=1; frame();
     return speed!=0 || direction!=0 || !calls.empty();
@@ -110,6 +137,14 @@ int main(int argc,char** argv) {
   }
   msg.axes[1]=1; msg.axes[7]=1; frame();
   if(speed<=0 || direction!=1) return 3;
+  if(name=="repeat"){
+    // Fresh headers from autorepeat cannot extend a non-neutral movement forever.
+    for(int i=0;i<16;++i){clock_s+=0.05; frame();}
+    if(speed!=0 || direction!=0) return 1;
+    msg.axes[1]=msg.axes[7]=0; frame();
+    msg.axes[1]=msg.axes[7]=1; frame();
+    return speed<=0 || direction!=1;
+  }
   if(name=="release"){
     msg.axes[7]=0; frame(); clock_s+=0.1; tick();
     if(neutrals<2) return 1;

@@ -49,6 +49,16 @@ class CameraTests(unittest.TestCase):
             self.assertEqual(pub.publish.call_args.args[0].header.stamp, 17)
         self.cap.release.assert_called_once()
 
+    def test_rect_info_matches_image_and_projection(self):
+        self.capture_one(64)
+        info = self.node.pub_info.publish.call_args.args[0]
+        self.assertEqual((info.width, info.height, info.header.stamp), (32, 24, 17))
+        self.assertEqual(info.header.frame_id, 'usb_cam')
+        self.assertAlmostEqual(info.P[0], 11.20332, places=4)
+        self.assertEqual(info.P[2], 16)
+        self.assertEqual(info.P[6], 12)
+        self.assertEqual(sum(abs(v) for v in info.D), 0)
+
     def test_capture_error_shuts_down_instead_of_leaving_an_idle_node(self):
         self.cap.read.side_effect = cv2.error('read failed')
         self.node._capture_loop()

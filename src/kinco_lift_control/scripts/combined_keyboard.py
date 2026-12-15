@@ -19,6 +19,7 @@ from geometry_msgs.msg import Twist
 from std_msgs.msg import Int8, String
 from std_srvs.srv import SetBool, Trigger
 from kinco_lift.teleop import ArrowParser
+from kinco_lift.keyboard_permit import KeyboardPermit
 from dynamic_reconfigure.server import Server as DynServer
 from kinco_lift_control.cfg import BaseSpeedConfig
 
@@ -68,6 +69,7 @@ class CombinedKeyboard:
                                                rospy.get_param('~base_angular_speed', 0.25))
         self.base_x, self.base_th, self.last_move = 0.0, 0.0, None
         self.control_speed, self.control_turn = 0.0, 0.0
+        self.base_active = False
         self.base_hold_s = 0.5  # 无新移动键超过0.5s底盘目标回零(依赖终端按键重复)
         self._reload_n = 0  # 每20次循环(约1s)重读一次底盘速度rosparam,支持外部热调
         self.parser = ArrowParser(extra_keys=CHASSIS_KEYS)
@@ -79,6 +81,7 @@ class CombinedKeyboard:
         self.confirm = rospy.ServiceProxy(self.ns + '/confirm_keyboard_coordinates', Trigger)
         self.reanchor = rospy.ServiceProxy(self.ns + '/reference_from_frame', Trigger)
         self.halt = rospy.ServiceProxy(self.ns + '/keyboard_stop', Trigger)
+        self.permit = KeyboardPermit(rospy, self.discard_keyboard)
         # rqt底盘调参入口;首次回调只同步显示值
         self._dyn_first = True
         self.dyn_base_srv = DynServer(BaseSpeedConfig, self.dyn_base_cb, namespace='~')
@@ -92,6 +95,18 @@ class CombinedKeyboard:
             self.base_yaml_path = None
 
     # ---------- 升降(逻辑与lift_keyboard.py一致) ----------
+    def discard_keyboard(self):
+        self.parser.pending = b''
+        self.escape_time = None
+        if self.direction:
+            self.neutral()
+        self.direction, self.last_arrow = 0, None
+        if self.base_active:
+            self.stop_base()
+        self.base_zero()
+        self.control_speed = self.control_turn = 0.0
+        self.last_move = None
+
     def status_cb(self, msg):
         try:
             state = json.loads(msg.data)
@@ -109,6 +124,8 @@ class CombinedKeyboard:
         self.lift_pub.publish(Int8(data=0))
 
     def publish_lift(self):
+        if not self.permit.allowed():
+            return
         if (not self.fresh() or self.last_arrow is None or
                 time.monotonic() - self.last_arrow > self.release_timeout):
             self.direction = 0
@@ -122,9 +139,11 @@ class CombinedKeyboard:
         self.base_zero()
         self.control_speed, self.control_turn = 0.0, 0.0
         self.last_move = None
-        self.publish_base()
+        self.publish_base(force_stop=True)
 
-    def publish_base(self):
+    def publish_base(self, force_stop=False):
+        if not force_stop and not self.permit.allowed():
+            return
         if self.last_move is None or time.monotonic() - self.last_move > self.base_hold_s:
             self.base_zero()
         target_speed = self.speed * self.base_x
@@ -138,6 +157,11 @@ class CombinedKeyboard:
             self.control_turn = min(target_turn, self.control_turn + 0.25)
         elif target_turn < self.control_turn:
             self.control_turn = max(target_turn, self.control_turn - 0.25)
+        # 空闲不占用仲裁。减速结束发一次零，主动停止即使空闲也发零。
+        active = self.control_speed != 0 or self.control_turn != 0
+        if not active and not self.base_active and not force_stop:
+            return
+        self.base_active = active
         twist = Twist()
         twist.linear.x = self.control_speed
         twist.angular.z = self.control_turn
@@ -149,6 +173,8 @@ class CombinedKeyboard:
             anchor = self.reanchor()
             rospy.loginfo('reference_from_frame %s: %s', anchor.success, anchor.message)
             if not anchor.success and 'already confirmed' not in anchor.message:
+                return
+            if not self.permit.allowed():
                 return
             result = self.confirm()
             rospy.loginfo('confirm %s: %s', result.success, result.message)
@@ -185,6 +211,9 @@ class CombinedKeyboard:
 
     # ---------- 动作分发 ----------
     def action(self, action):
+        if not self.permit.allowed(key=True):
+            rospy.logwarn_throttle(2, 'Keyboard locked by gamepad or missing permit. Release keys.')
+            return action != 'quit'
         if isinstance(action, tuple):
             if action[0] == 'move':
                 self.base_x, self.base_th = action[1], action[2]
@@ -252,6 +281,7 @@ class CombinedKeyboard:
         running = True
         try:
             tty.setcbreak(fd)
+            print('手柄在线时键盘锁定。需持续收到 joy_control 的键盘许可，松键后重新按键。')
             while running and not rospy.is_shutdown():
                 readable, _, _ = select.select([fd], [], [], 0.05)
                 actions = []
@@ -291,10 +321,11 @@ class CombinedKeyboard:
                 self.publish_base()
         finally:
             try:
-                self.neutral()
-                self.stop_base()
-                if self.halt.resolved_name:
-                    self.halt()
+                if self.permit.allowed():
+                    self.neutral()
+                    self.stop_base()
+                    if self.halt.resolved_name:
+                        self.halt()
             except (rospy.ROSException, rospy.ServiceException):
                 pass
             finally:

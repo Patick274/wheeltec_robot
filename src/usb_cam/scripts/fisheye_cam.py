@@ -10,7 +10,7 @@ import rospy
 import cv2
 import numpy as np
 import yaml
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
 from cv_bridge import CvBridge
 
 
@@ -62,6 +62,9 @@ class FisheyeCam:
 
         self.bridge = CvBridge()
         self.pub_rect = rospy.Publisher('image_rect', Image, queue_size=2)
+        self.pub_info = rospy.Publisher('camera_info', CameraInfo, queue_size=2)
+        self.rect_K = new_K.ravel().tolist()
+        self.rect_P = np.column_stack((new_K, np.zeros(3))).ravel().tolist()
         self.pub_raw = None
         if self.publish_raw:
             self.pub_raw = rospy.Publisher('image_raw', Image, queue_size=1)
@@ -112,6 +115,15 @@ class FisheyeCam:
             msg.header.stamp = stamp
             msg.header.frame_id = 'usb_cam'
             self.pub_rect.publish(msg)
+            # 仅描述去畸变后的虚拟针孔相机，不能用于原始鱼眼图。
+            info = CameraInfo()
+            info.header = msg.header
+            info.width, info.height = self.out_w, self.out_h
+            info.distortion_model = 'plumb_bob'
+            info.D = [0.0] * 5
+            info.K, info.P = self.rect_K, self.rect_P
+            info.R = [1., 0., 0., 0., 1., 0., 0., 0., 1.]
+            self.pub_info.publish(info)
             if self.pub_raw is not None:
                 if self.raw_w > 0 and self.raw_w < img.shape[1]:
                     raw_h = max(1, int(self.raw_w * img.shape[0] / img.shape[1]))

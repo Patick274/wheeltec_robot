@@ -88,7 +88,7 @@ src:
           读串口逐帧校验(BCC)→ 解析速度/IMU/电压 → 发布 odom,imu,PowerVoltage 话题,
           并对速度积分得里程计位姿
   Quaternion_Solution.cpp:
-    作用: IMU 姿态解算(Mahony 互补滤波: 角速度积分 + 加速度计重力修正)
+    作用: IMU 姿态解算(Mahony 互补滤波，角速度积分 + 加速度计重力修正)
     输出: 四元数写入全局 Mpu6050.orientation
 
 # ============================================================
@@ -134,14 +134,16 @@ launch:
 launch_include:
   base_serial.launch:
     作用: 底盘节点 + twist_mux 速度仲裁
-    内容: twist_mux 节点(手柄 cmd_vel_teleop 高优先级,导航 cmd_vel_nav 低优先级→cmd_vel)
+    内容: twist_mux 节点(手动 cmd_vel_teleop 高优先级，已授权 cmd_vel_nav_checked 低优先级 → cmd_vel)
           + wheeltec_robot_node(串口 /dev/wheeltec_controller,115200)
+    授权: outdoor_guard 区分规划器 cmd_vel_planned 和上位机 cmd_vel_nav，默认均关闭，详见 all_control_command/OUTDOOR.md
   teb_local_planner.launch:
     作用: move_base + teb 局部规划器(默认方案)
     内容: 加载 param_common 4 个文件 + param_$(car_mode)/teb + costmap;
-          remap cmd_vel → cmd_vel_nav(交 twist_mux 仲裁)
+          remap cmd_vel → cmd_vel_planned，交 outdoor_guard 检查
   dwa_local_planner.launch:
     作用: move_base + dwa 局部规划器(Jetson 负载高时的轻量备选)
+    输出: 与 teb 一样使用 cmd_vel_planned
   robot_pose_ekf.launch:
     作用: EKF 融合轮式里程计 + IMU,发布 odom_combined 定位
     备注: is_cartographer:=true 时不启动(cartographer 自己发 map→odom_combined)

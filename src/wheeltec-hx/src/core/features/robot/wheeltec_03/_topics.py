@@ -6,11 +6,28 @@
 
 **本表的信息来源与核实状态**（接入纪律：每条都要说清哪来的、核没核）：
 - 话题名/消息类型推导自机器人侧 catkin 工作空间源码（PHM/src，
-  2026-11-10 离线阅读）——`turn_on_wheeltec_robot/src/wheeltec_robot.cpp`
-  （/PowerVoltage、/odom、/imu）、`kinco_lift_control/scripts/lift_node.py`
-  （/lift/*）、`turn_on_wheeltec_robot/launch/robot_model_visualization.launch`
+  2026-11-10 首次离线阅读，**2026-12-14 二次离线复读**）——
+  `turn_on_wheeltec_robot/src/wheeltec_robot.cpp`（/PowerVoltage、/odom、
+  /imu）、`kinco_lift_control/scripts/lift_node.py`（/lift/*）、
+  `turn_on_wheeltec_robot/launch/robot_model_visualization.launch`
   （robot_description、robot_state_publisher → /tf、/tf_static、
-  /joint_states）、`usb_cam/launch`（/image_raw/compressed）。
+  /joint_states）、`usb_cam/launch/wheeltec_cam.launch` +
+  `usb_cam/scripts/fisheye_cam.py`（/usb_cam/image_rect、/usb_cam/image_raw）、
+  `turn_on_wheeltec_robot/launch/include/base_serial.launch` +
+  `wheeltec_joy_control/config/twist_mux.yaml`（twist_mux 仲裁链）。
+- **2026-12-14 复读相对首读的三处实质变化**：
+  1. 相机链路 12-07 换代：usb_cam_node + image_transport
+     （/image_raw/compressed）退役，改为 fisheye_cam 一体节点
+     （cv2 直采 + 去畸变）发 **raw** sensor_msgs/Image——不再有压缩
+     变体（rospy Publisher 无 image_transport 插件），上位机侧须靠
+     rosbridge png 压缩订阅（见 image 管道注释）。
+  2. /cmd_vel 12-09 起归 twist_mux 独占输出（手柄 /cmd_vel_teleop
+     优先级 100、导航 /cmd_vel_nav 优先级 10）——本链路速度指令
+     改发 /cmd_vel_nav，直发 /cmd_vel 会与 mux 输出互相打架。
+  3. /lift 服务面扩员：home_to_lower_limit（12-10 受监督收回，
+     quick_home 核心）与 update_speed_zones（12-03 速度区热更新）
+     新增；reset_fault/reference_here/recover_to_lower_limit 为首读
+     遗漏的既有服务，本次补齐。
 - **待真机核实**：按 docs/onboarding.md 的自省链路（scripts/
   introspection_probe.py + verify_wheeltec_03.py）在真机上跑一遍，
   逐条核对后把本段的"待核实"标注去掉。这正是提示词.txt 方法论的
@@ -24,15 +41,27 @@
 TOPICS: dict[str, dict[str, dict]] = {
     # 图像管道（pipe=image）：
     "image": {
-        # 主摄（usb_cam 的 image_transport 压缩插件；launch 里 remap 到
-        # /image_raw/compressed）。ROS1 sensor_msgs/CompressedImage 是标准
-        # 类型，不涉及厂商接口包。
-        # queue_length=1 + throttle 100ms：高频大流量只保最新帧
-        # （jdyw-hx 实测纪律，沿用）。
-        "color": {"topic": "/image_raw/compressed",
-                  "msg": "sensor_msgs/msg/CompressedImage",
+        # 主摄去畸变画面（fisheye_cam 一体节点，ns=usb_cam；12-07 换代，
+        # 取代旧 usb_cam_node 的 /image_raw/compressed）。
+        # **是 raw sensor_msgs/Image，不是压缩图**——rospy Publisher 没有
+        # image_transport 插件，话题本身没有 /compressed 变体。带宽纪律：
+        # 1024×768 bgr8 ≈ 2.25MB/帧，原生 ~10fps 直推 rosbridge 会爆
+        # （JSON+base64 再膨胀 ~33%）——必须 compression="png"（rosbridge
+        # 会把 Image 转成 CompressedImage 形态的 dict 下发，format 类似
+        # "bgr8; png compressed bgr8"，解析在 _worker.parse_camera）+
+        # queue_length=1 + 节流保最新帧。
+        "color": {"topic": "/usb_cam/image_rect",
+                  "msg": "sensor_msgs/msg/Image",
                   "qos": "sensor_data",
-                  "roslibpy": {"queue_length": 1, "throttle_rate": 100}},
+                  "roslibpy": {"queue_length": 1, "throttle_rate": 200,
+                               "compression": "png"}},
+        # 未去畸变的原始鱼眼（960 宽降采样预览，launch 默认 publish_raw
+        # :=true）——排障/画面对比用，常规显示订 color 即可。
+        "color_raw": {"topic": "/usb_cam/image_raw",
+                      "msg": "sensor_msgs/msg/Image",
+                      "qos": "sensor_data",
+                      "roslibpy": {"queue_length": 1, "throttle_rate": 500,
+                                   "compression": "png"}},
     },
     "telemetry": {
         # 装配描述（URDF，robot_state_publisher 体系的标准参数话题；
@@ -98,6 +127,23 @@ TOPICS: dict[str, dict[str, dict]] = {
                               "qos": "default",
                               "roslibpy": {"queue_length": 1,
                                            "throttle_rate": 200}},
+        # 忙闲（latch；升降动作进行中=True）。面板据此决定按钮可用态，
+        # 不必从 /lift/status JSON 里二次解析。
+        "lift_busy": {"topic": "/lift/busy",
+                      "msg": "std_msgs/msg/Bool",
+                      "qos": "transient_local",
+                      "rearm_dry_limit": 2},
+        # 升降→底盘运动许可（Bool 展示版，lift 节点每个控制周期发布）。
+        # False = 联锁生效中，底盘被机器人侧强制零速——上位机据此提示
+        # "为什么发速度车不动"，与 velocity 指令的注释互证。
+        # 注：技术握手本体 /lift/base_motion_permit（UInt64 令牌）由底盘
+        # 节点消费，上位机不需要订；/joy 手柄心跳同理（掉线保护是
+        # 机器人侧 joycontrol 的职责）。
+        "lift_base_permitted": {"topic": "/lift/base_motion_permitted",
+                                "msg": "std_msgs/msg/Bool",
+                                "qos": "default",
+                                "roslibpy": {"queue_length": 1,
+                                             "throttle_rate": 500}},
     },
 }
 
@@ -107,14 +153,18 @@ COMMANDS: dict[str, dict[str, dict]] = {
     # topic → publish / service → call。本机型是 ROS1 机器人，无 action
     # 服务端在案（待真机自省核实；若发现再补族层 send_goal）。
     "telemetry": {
-        # 底盘速度（twist_mux 仲裁后统一进 /cmd_vel；手柄优先级高于本链路
-        # 的导航/遥控——仲裁规则见机器人侧 wheeltec_joy/config/twist_mux.yaml）。
+        # 底盘速度——发 /cmd_vel_nav（twist_mux 导航输入，优先级 10）。
+        # 12-09 起 /cmd_vel 是 twist_mux 的**独占输出**（手柄
+        # /cmd_vel_teleop 优先级 100 + 本通道仲裁后进底盘，见
+        # wheeltec_joy_control/config/twist_mux.yaml）——直发 /cmd_vel
+        # 会与 mux 输出流互相打架，且丢掉手柄抢占保护。手柄占用摇杆时
+        # 本通道被压制，松手 0.5s（mux timeout）后自动恢复接管。
         # zero：看门狗超时回落的安全值。
         # **注意升降联锁**（机器人侧实现，本表只是记录）：底盘节点在升降
         # 未给 /lift/base_motion_permit 时强制零速——上位机发速度≠底盘会动，
-        # 动不了先看 /lift/status（这是安全特性，不是故障）。
+        # 动不了先看 /lift/base_motion_permitted（这是安全特性，不是故障）。
         "velocity": {"kind": "topic",
-                     "topic": "/cmd_vel",
+                     "topic": "/cmd_vel_nav",
                      "msg": "geometry_msgs/msg/Twist",
                      "qos": "default",
                      "parts": ["chassis"],
@@ -152,5 +202,39 @@ COMMANDS: dict[str, dict[str, dict]] = {
                                     "service": "/lift/escape_upper_limit",
                                     "srv": "std_srvs/srv/Trigger",
                                     "parts": ["lift"]},
+        # 受监督收回下限位（12-10 新增，quick_home 核心；收回全程受 lift
+        # 节点监督，是日常收回的**推荐路径**。另有机器人侧应急直连 CAN 的
+        # emergency_home.py 绕开 lift 监督，那是现场排障手段，不经上位机）。
+        "lift_home": {"kind": "service",
+                      "service": "/lift/home_to_lower_limit",
+                      "srv": "std_srvs/srv/Trigger",
+                      "parts": ["lift"]},
+        # 故障复位（清 fault 状态字；复位后需重新 enable 才能动）。
+        "lift_reset_fault": {"kind": "service",
+                             "service": "/lift/reset_fault",
+                             "srv": "std_srvs/srv/Trigger",
+                             "parts": ["lift"]},
+        # 当前位置设为会话零点（reference）。
+        "lift_reference_here": {"kind": "service",
+                                "service": "/lift/reference_here",
+                                "srv": "std_srvs/srv/Trigger",
+                                "parts": ["lift"]},
+        # 恢复至下限位（限位异常后的恢复路径；与 home 的区别是面向
+        # "限位状态丢失"场景而非日常收回——真机核实语义后精简注释）。
+        "lift_recover_to_lower_limit": {"kind": "service",
+                                        "service": "/lift/recover_to_lower_limit",
+                                        "srv": "std_srvs/srv/Trigger",
+                                        "parts": ["lift"]},
+        # 速度区热更新（12-03 新增；仅在轴静止且未使能时接受，counts 为
+        # 编码器原始计数。请求/响应字段见机器人侧
+        # kinco_lift_control/srv/UpdateSpeedZones.srv）。
+        "lift_update_speed_zones": {"kind": "service",
+                                    "service": "/lift/update_speed_zones",
+                                    "srv": "kinco_lift_control/srv/UpdateSpeedZones",
+                                    "parts": ["lift"]},
+        # 注：/lift 键盘通道（enable_keyboard / confirm_keyboard_coordinates
+        # / keyboard_stop + /lift/keyboard_command Int8）是机器人本地前端
+        # （手柄 joycontrol、键盘脚本）的内部接口，上位机走上面的 jog/move
+        # 服务直达，不接入该通道，避免与本地前端互抢。
     },
 }

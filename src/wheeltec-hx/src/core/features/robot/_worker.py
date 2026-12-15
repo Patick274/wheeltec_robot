@@ -199,11 +199,15 @@ class RobotLink:
         import roslibpy
 
         decl = self._topics[cap]
-        opts = dict(decl.get("roslibpy", {}))     # 腿特定选项（节流/队长）
+        opts = dict(decl.get("roslibpy", {}))     # 腿特定选项（节流/队长/压缩）
         topic = roslibpy.Topic(
             self._ros, decl["topic"], to_rosbridge_type(decl["msg"]),
             queue_size=int(opts.get("queue_length", 1)),
-            throttle_rate=int(opts.get("throttle_rate", 0)))
+            throttle_rate=int(opts.get("throttle_rate", 0)),
+            # rosbridge 压缩档（"none"/"png"/"cbor"…；None 走 rosbridge
+            # 默认）。raw sensor_msgs/Image 必须 "png" 才有实用带宽，
+            # rosbridge 会以 CompressedImage 形态下发（见机型表注释）。
+            compression=opts.get("compression") or None)
         topic.subscribe(lambda msg, c=cap: self._on_message(c, msg))
         with self._lock:
             self._subs[cap] = topic

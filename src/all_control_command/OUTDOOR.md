@@ -30,7 +30,7 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 | HX 上位机 | `/cmd_vel_nav` → outdoor_guard → `/cmd_vel_nav_checked` → twist_mux | 与导航互斥，旧客户端若提示松手后自动恢复，以实际守卫状态为准 |
 | 输出 | twist_mux → `/cmd_vel` → 底盘 | 用 `rostopic info /cmd_vel` 核对唯一发布者。其他直接发布者会绕过仲裁 |
 
-- 手柄单次走行或升降在 **0.5 s** 达到截止阈值，正常长按也会截止。左摇杆、十字键回中并松开按键再操作。阈值不含调度及机械制动时间。无线接收器可能重复上次输入，不能只看 /joy 频率。RB 只停止升降。
+- 手柄推杆或扣扳机即连续动作，松手即停；/joy 断流 0.5 s 自动急停并需回中（12-15 已实测关机/拔接收器后 /joy 可靠停更，断链可检测）。无线接收器若出现重发旧值的新硬件行为，不能只看 /joy 频率。LB 停止并失能全部（再动须按 RB 武装）；RB 一键确认坐标+使能底盘与升降。
 - `/outdoor_guard/state` 启动为 `manual / startup`。导航和 HX 默认均未授权。两项 SetBool 服务为 `/outdoor_guard/arm_navigation` 和 `/outdoor_guard/arm_remote`。任一传 false 都撤销授权。仅在现场允许测试后才可申请对应模式。
 - 申请要求人工通道静默超过 0.5 s、有效融合扫描、无已知未结束目标。导航还需 0.6 s 内的目标状态，并在授权后创建新目标。10 s 内无首条获准命令即失效。导航和 HX 的试验软件上限为 0.15 m/s 和 0.25 rad/s，按比例缩放，未实测停车距离。
 - 手动底盘命令、非零升降方向、扫描无效、扫描或指令间隔超过 0.30 s 等会撤销相应授权并请求零速。导航退出还会请求取消目标，需复查 /move_base/status。信号恢复后不自动续行。人工通道不经过扫描检查。双雷达须各有新帧和有效回波，开阔地单侧全无回波也可能中断融合。

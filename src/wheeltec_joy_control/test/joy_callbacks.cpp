@@ -31,6 +31,7 @@ namespace sensor_msgs {
 struct Joy {
   using ConstPtr=std::shared_ptr<const Joy>;
   struct { ros::Time stamp; } header;
+  // 默认全0: 扳机(LT/RT)阈值<0.0, 0即未扣; 真机静息为+1.0。
   std::vector<float> axes=std::vector<float>(8);
   std::vector<int> buttons=std::vector<int>(11);
 };
@@ -40,12 +41,12 @@ static std::function<void()> tick;
 static std::vector<std::string> calls;
 static int direction=0;
 static int neutrals=0;
-static double speed=0;
+static double speed=0, angz=0, liny=0;
 namespace ros {
 struct Subscriber {};
 struct Publisher {
   void publish(std_msgs::Time v){keyboard_permit=v.data.toSec();}
-  void publish(geometry_msgs::Twist v){speed=v.linear.x;}
+  void publish(geometry_msgs::Twist v){speed=v.linear.x; angz=v.angular.z; liny=v.linear.y;}
   void publish(std_msgs::Int8 v){direction=v.data; if(!v.data) ++neutrals;}
 };
 struct ServiceClient {
@@ -78,6 +79,8 @@ void spin(){}
 #include "../src/control.cpp"
 #undef main
 
+// 键位(新方案): RB=buttons[5]一键确认+使能+武装, LB=buttons[4]停止+失能,
+// Y=buttons[3]单独确认, RT=axes[5]升(扣下=-1), LT=axes[2]降。底盘未武装不出指令。
 int main(int argc,char** argv) {
   if(argc!=2) return 2;
   WheeltecJoy node;
@@ -88,6 +91,9 @@ int main(int argc,char** argv) {
     send(std::make_shared<sensor_msgs::Joy>(msg));
     tick();
   };
+  const std::string CONFIRM="/lift/confirm_keyboard_coordinates";
+  const std::string ENABLE="/lift/enable_keyboard";
+  const std::string STOP="/lift/keyboard_stop";
   if(name=="ownership"){
     tick();
     if(keyboard_permit!=0) return 1;
@@ -103,7 +109,8 @@ int main(int argc,char** argv) {
     if(speed!=0) return 8;
     msg.axes[1]=0;
     for(int i=0;i<25;i++){clock_s+=.05; frame(); if(keyboard_permit!=0) return 4;}
-    msg.axes[7]=1; frame();
+    msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();  // RB武装
+    msg.axes[5]=-1; frame();                                // RT=升
     if(direction!=1) return 9;
     clock_s+=.51; tick();
     if(keyboard_permit!=0 || direction!=0) return 5;
@@ -113,40 +120,85 @@ int main(int argc,char** argv) {
     return keyboard_permit!=0;
   }
   if(name=="startup"){
-    msg.axes[1]=1; msg.axes[7]=1; msg.buttons[2]=1; frame();
+    msg.axes[1]=1; msg.axes[5]=-1; msg.buttons[5]=1; frame();
     return speed!=0 || direction!=0 || !calls.empty();
+  }
+  if(name=="base_disarmed"){
+    frame();                    // 回中清除启动保护
+    msg.axes[1]=1; frame();     // 未武装推杆不出指令
+    if(speed!=0) return 1;
+    msg.axes[5]=-1; frame();    // 未武装扳机不出方向
+    return direction!=0;
   }
   frame();
   if(name=="enable_neutral"){
-    msg.buttons[2]=1; frame();
-    msg.buttons[2]=0; frame();
+    msg.buttons[5]=1; frame();
+    msg.buttons[5]=0; frame();
     return neutrals==0;
   }
   if(name=="held_enable"){
-    msg.buttons[2]=1; msg.axes[7]=1; frame(); frame();
+    msg.buttons[5]=1; msg.axes[5]=-1; frame(); frame();
     return direction!=0 || !calls.empty();
   }
   if(name=="conflicting"){
-    msg.buttons[2]=msg.buttons[3]=1; frame();
+    msg.buttons[5]=msg.buttons[3]=1; frame();
     return !calls.empty();
   }
   if(name=="edge"){
-    msg.buttons[2]=1; frame(); frame(); frame();
-    msg.buttons[2]=0; frame(); msg.buttons[2]=1; frame();
-    return calls!=std::vector<std::string>(2,"/lift/enable_keyboard");
+    msg.buttons[5]=1; frame(); frame(); frame();
+    msg.buttons[5]=0; frame(); msg.buttons[5]=1; frame();
+    std::vector<std::string> want={CONFIRM,ENABLE,CONFIRM,ENABLE};
+    return calls!=want;
   }
-  msg.axes[1]=1; msg.axes[7]=1; frame();
+  if(name=="y_confirm_only"){
+    msg.buttons[3]=1; frame();
+    return calls!=std::vector<std::string>(1,CONFIRM);
+  }
+  const std::string HOME="/lift/home_to_lower_limit";
+  if(name=="double_a_home"){
+    // 双击A(0.3s内第二击): 调用受监督收回一次; 不误触模式切换
+    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();
+    clock_s+=0.3;
+    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();
+    if(std::count(calls.begin(),calls.end(),HOME)!=1) return 1;
+    clock_s+=0.5; tick();
+    if(std::count(calls.begin(),calls.end(),HOME)!=1) return 2;
+    return 0;
+  }
+  // RB武装(确认+使能), 此后推杆/扳机生效
+  msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();
+  msg.axes[1]=1; msg.axes[5]=-1; frame();
   if(speed<=0 || direction!=1) return 3;
-  if(name=="repeat"){
-    // Fresh headers from autorepeat cannot extend a non-neutral movement forever.
+  if(name=="single_a_mode"){
+    msg.axes[1]=0; msg.axes[5]=0; frame();      // 回中
+    msg.buttons[1]=1; frame(); msg.buttons[1]=0; frame();  // B -> 麦轮
+    msg.axes[0]=1; frame();                      // 转向杆: 麦轮模式走linear.y
+    if(liny==0 || angz!=0) return 1;
+    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();  // 单击A
+    clock_s+=0.2; tick();                        // 窗口未过, 仍是麦轮
+    if(liny==0 || angz!=0) return 2;
+    clock_s+=0.3; tick();                        // 窗口过, 落实普通转向(布局在下一帧刷新)
+    frame();
+    if(angz==0 || liny!=0) return 3;
+    if(std::count(calls.begin(),calls.end(),HOME)) return 4;  // 单击不触发收回
+    msg.axes[0]=0; frame();
+    return 0;
+  }
+  if(name=="continuous"){
+    // 推住+新帧 = 持续输出(已取消0.5s截止)
     for(int i=0;i<16;++i){clock_s+=0.05; frame();}
-    if(speed!=0 || direction!=0) return 1;
-    msg.axes[1]=msg.axes[7]=0; frame();
-    msg.axes[1]=msg.axes[7]=1; frame();
-    return speed<=0 || direction!=1;
+    if(speed<=0 || direction!=1) return 1;
+    // 断流0.6s → 断流急停层归零并要求回中
+    clock_s+=0.6; tick();
+    if(speed!=0 || direction!=0) return 2;
+    frame();                                   // 轴仍保持, 但需先回中
+    if(speed!=0 || direction!=0) return 3;
+    msg.axes[1]=0; msg.axes[5]=0; frame();
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    return (speed<=0 || direction!=1) ? 4 : 0;
   }
   if(name=="release"){
-    msg.axes[7]=0; frame(); clock_s+=0.1; tick();
+    msg.axes[5]=0; frame(); clock_s+=0.1; tick();
     if(neutrals<2) return 1;
     clock_s+=1; tick(); const int count=neutrals; tick();
     return neutrals!=count;
@@ -162,14 +214,30 @@ int main(int argc,char** argv) {
   else if(name=="nan") {msg.axes[1]=std::numeric_limits<float>::quiet_NaN(); frame();}
   else if(name=="late") {clock_s+=1; send(std::make_shared<sensor_msgs::Joy>(msg)); tick();}
   else if(name=="reconnect") {clock_s+=1; tick(); frame();}
-  else if(name=="halt"){
-    msg.buttons[2]=1; msg.buttons[5]=1; frame(); frame();
-    msg.buttons[5]=0; frame();
-    return direction!=0 || calls!=std::vector<std::string>(1,"/lift/keyboard_stop");
+  else if(name=="disable"){
+    msg.buttons[4]=1; frame();                 // LB: 停止+失能
+    if(direction!=0 || speed!=0) return 1;
+    std::vector<std::string> want={CONFIRM,ENABLE,STOP,ENABLE};
+    if(calls!=want) return 2;
+    msg.buttons[4]=0; frame();
+    msg.axes[5]=-1; frame();                   // 失能后扳机无效(且扳机未松,保持释放要求)
+    if(direction!=0) return 3;
+    msg.axes[1]=1; frame();                    // 失能后推杆无效
+    if(speed!=0) return 4;
+    msg.axes[1]=0; msg.axes[5]=0; frame();     // 全松,解除释放要求
+    msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();  // RB重新武装
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    return (speed<=0 || direction!=1) ? 5 : 0;
+  }
+  else if(name=="both_triggers"){
+    msg.axes[2]=-1; frame();                   // LT+RT同扣=冲突不动
+    if(direction!=0) return 1;
+    msg.axes[2]=0; frame();                    // 松开LT, RT单独生效
+    return direction!=1;
   }
   else if(name=="neutral") {
-    clock_s+=1; tick(); msg.axes[1]=msg.axes[7]=0; frame();
-    msg.axes[1]=msg.axes[7]=1; frame();
+    clock_s+=1; tick(); msg.axes[1]=msg.axes[5]=0; frame();
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
     return speed<=0 || direction!=1;
   }
   else return 2;

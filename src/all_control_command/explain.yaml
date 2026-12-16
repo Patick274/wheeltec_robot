@@ -58,7 +58,7 @@
 #     local_planner:=teb(默认) / dwa(Jetson 负载高时切换)
 # rrt_slam.launch                rrt 自主探索建图(建图+导航同时开)
 # keyboard_teleop.launch         键盘控制(指令走 twist_mux 高优先级端)
-# joy_control.launch             手柄控制，连续动作最多 0.5 s，接管后导航不自动恢复。
+# joy_control.launch             手柄控制，推杆/扳机连续动作、断流0.5s急停，接管后导航不自动恢复。
 
 # ---------- 开机自启(systemd用户服务, 2026-12-13新增) ----------
 # wheeltec-joy-robot.service: 开机自动执行 自检 -> start_all_joy.launch

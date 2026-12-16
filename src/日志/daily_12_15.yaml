@@ -50,8 +50,15 @@ date: '2026-12-15'
     - 顺序: 1
       任务: Jetson 构建与部署核对
       预计分钟: 30
-      状态: 待验证
+      状态: 通过(2026-12-15 KIMI回填)
       检查: 先隔离构建，核对安装路径及 Linux 进程互斥测试。记录实际部署版本、未提交改动和配置，确认手柄、键盘、底盘和升降程序版本一致。
+      证据: >-
+        HEAD=e4bdf52(工作区干净,谱系e4bdf52→3171d17→6318aaf); 隔离构建目录~/phm-check-QvXHFoDn,
+        6包catkin_make+install全过,7个可执行文件(lsm10_v2_double/wheeltec_robot_node/outdoor_guard.py/
+        field_check.py/joycontrol/fisheye_cam.py/lift_node.py)安装检查通过; 测试: 控制262/262(含Linux补跑
+        POSIX SIGKILL用例)/导航采集20/相机8, g++9.4实编C++用例; HX上位机19项Windows结果有效(Jetson
+        Python3.8不支持dataclass slots=True,HX定位为PC侧不部署); live devel二进制18:45重建晚于源码检出
+        18:23,部署=HEAD; lift.yaml四门门禁均true。
     - 顺序: 2
       任务: 整机冷启动与自启检查
       预计分钟: 15

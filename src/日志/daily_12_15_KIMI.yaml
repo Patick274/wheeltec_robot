@@ -1,0 +1,72 @@
+# 工作日志 2026-12-15(上午,KIMI): 12-13~15日志代码核对 + 室内联调第1项通过 + 第2/3/8项预备就绪
+date: '2026-12-15'
+robot: wheeltec senior + Kinco FD125升降柱
+scope: 核对12-13/14/15三日日志与代码一致性; 本机跑测试与隔离构建; 室内联调第1项回填; 第2/3/8项现场预备
+基线: HEAD=e4bdf52(谱系e4bdf52→3171d17→6318aaf, 工作区干净)
+
+代码核对(逐条对照日志声明,行号级):
+  12-14提交3171d17: 8条声明全部一致
+    - control.cpp: 边沿触发(长按不再每帧调服务)/RB优先于升降与服务键/组合服务键拒绝/
+      启动异常重连后强制回中/拒绝短帧非法过期帧/单调时钟断流检查
+    - joy_node.cpp: 保留初始轴值/短读不复用旧事件/断开时保留数组长度+零时间戳零值通知
+    - robot_preflight.sh: 只认/dev/input/wheeltec_gamepad(字符设备+读权限)
+      注: "工作区环境加载"检查实际在start_joy_robot.sh(source失败即退),日志措辞略宽
+    - combined_keyboard.py: 连按加速钳制0.01~1.0m/s·0.01~2.0rad/s; 停止先清斜坡发零再调服务
+    - wheeltec_robot.cpp: 合成平移>1m/s或|角速度|>2rad/s整条归零(不截断);
+      串口逐字节读,超时清半帧,收齐24字节再读帧尾
+    - 升降: 四项授权严格is True(1/'false'均拒动); lift_node与emergency_home互斥=
+      抽象UNIX套接字锁kinco-lift:{iface}:{node}; emergency_home先授权限位、复读位置再选速、
+      减速区不先发巡航、反向/跳变/超时/ROS退出全查
+    - fisheye_cam.py: 采集成功才打时间戳/原图rect共用/每帧消费一次/INTER_AREA
+      注: 单次read失败只告警重试,异常(cv2.error/OSError)才退出
+  12-15提交e4bdf52: 10条一致,1条部分一致
+    部分一致: "键盘空闲不发零速心跳"只在combined_keyboard.py实现;
+      turtlebot_teleop_key.py/lift_keyboard.py仅加许可闸。运行路径
+      start_all→keyboard_standby→combined_keyboard,运行时行为符合日志意图,仅措辞对象不准
+    一致: 0.5s单次动作截止(长按同截止,回中松键再操作)/0.15s键盘许可TTL/0.2s交接回中/
+      /manual/keyboard_permit/重连撤销许可/双雷达双侧新帧+有效回波/outdoor_guard互斥授权+
+      0.15m/s·0.25rad/s限速/outdoor_overlay复用底盘/3264x2448采集过滤过期倒序重复帧/
+      五取一留验/map→usb_cam静态TF已取消/field_check record+audit(证据不足输出null)/
+      jetson_offline_check.sh/OUTDOOR.md/twist_mux独占/cmd_vel(人工通道不过扫描检查)
+    附带计数差: 实测46 XML/59 py/31 yaml vs 日志45/58/32(统计口径差,非实质矛盾)
+
+本机实测(Jetson, Python3.8.10/g++9.4/ROS Noetic):
+  控制套件: 262/262通过(Windows跳过的1项POSIX SIGKILL在Linux实跑通过);
+    含g++实编手柄回调/底盘门禁/应急SDO用例,无跳过
+  导航与采集: 20/20(含g++双雷达回调模拟); 相机: 8/8
+  HX上位机: 本机无法运行——dataclass(slots=True)需Python≥3.10,Jetson仅3.8/3.9;
+    HX定位为PC侧rosbridge客户端(无ROS环境的电脑),不部署Jetson,Windows 19/19结果有效;
+    建议HX README补最低Python版本说明(待办)
+  隔离构建: jetson_offline_check.sh --build全绿——6包catkin_make+install+
+    7可执行文件(lsm10_v2_double/wheeltec_robot_node/outdoor_guard.py/field_check.py/
+    joycontrol/fisheye_cam.py/lift_node.py)检查通过; 构建目录~/phm-check-QvXHFoDn保留备查
+  部署一致性: live devel二进制18:45重建,晚于源码检出18:23,=HEAD ✓
+  lift.yaml四门门禁: 均true(12-10现场确认开放) ✓
+  系统侧(12-13配置复核): udev规则/systemd服务enabled/linger=yes/robot_stop等别名均在;
+    服务当前activating=接收器未插,自检60s等待窗口内重试,属设计的热插恢复行为
+
+室内联调进度(对照daily_12_15.yaml首轮任务顺序):
+  第1项(Jetson构建与部署核对): 通过——已回填daily_12_15.yaml状态与证据
+  第2/3/8项: 预备完成,等现场条件(用户确认不动作保障就位前不拉起整栈)
+    硬件通路: can0 UP(ERROR-ACTIVE); 底盘串口ttyUSB1(wheeltec_controller);
+      双雷达ttyUSB0/2(wheeltec_lidar1/2)
+    磁盘39G可用; rosbag/rostopic/roslaunch齐; 图形会话:1在(可加keyboard_standby)
+    field_check.py默认话题覆盖第3项全部要求(/joy//manual/keyboard_permit/
+      /cmd_vel_teleop//lift/keyboard_command)
+    手柄接收器当前未插; 插上后自启服务约10~70s自动拉起整栈,禁手动start_robot
+  冷启动(reboot会断Claude会话): 用户决定放最后做
+  运动类第4~7项: 需现场另行确认急停/场地隔离/操作员,今天未定
+
+下午继续入口(用户操作顺序已发):
+  1. 用户做不动作保障(电机断电/急停按住/轮子架空 三选一)+插接收器,等约1分钟自起
+  2. 第2项: 节点清单(12-13实测11个)/rostopic info /cmd_vel唯一发布者twist_mux/串口CAN占用核对
+  3. 第3项: 图形终端加keyboard_standby,按口令做回中/关机休眠/拔插/重连四动作,
+     每事件独立录包(field_check record --seconds 60)
+     重点: 确认接收器是否重发旧值(看/joy时间戳是否前进,audit的nonadvancing_stamp),
+     复核长按0.5s截止; 无线失联行为未确认前不放开连续控制
+  4. 第8项: 双雷达/IMU/里程计/相机帧+试录包回读audit
+  5. 最后reboot冷启动核对,重启后重连会话
+
+遗留备查:
+  - ~/phm-check-QvXHFoDn(隔离构建目录,确认后可删)
+  - /tmp/mini_pytest.py(临时pytest替代harness,/tmp重启自清)

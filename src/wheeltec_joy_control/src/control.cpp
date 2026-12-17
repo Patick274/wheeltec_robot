@@ -16,12 +16,13 @@
 // 键位映射(全部可在 launch 中改参数):
 //   左摇杆  axes[1]=前后, axes[0]=转向            (底盘, 须先按RB武装)
 //   右摇杆  axes[4]=线速度倍率, axes[3]=角速度倍率 (0~2倍)
-//   A buttons[0]=普通转向模式(单击,延迟0.4s等第二击); 双击A=受监督收回到下限位
-//     (需摇杆回中、扳机松开; 服务端门禁要求先LB失能)   B buttons[1]=麦轮平移模式
+//   A buttons[0]=普通转向模式, B buttons[1]=麦轮平移模式
 //   RT axes[5]=升降柱升, LT axes[2]=升降柱降 (扳机静息+1.0, 扣过半程生效,
 //     按住连续动, 松手停; 两扳机同扣=冲突不动)
 //   RB buttons[5]=一键确认坐标+使能: 底盘武装 + 升降(确认→失败自动重锚再确认→使能)
-//   LB buttons[4]=停止+失能: 立即零速 → 升降停止 → 取消使能 → 底盘解除武装; 再动须按RB
+//   LB buttons[4]=停止+失能/收回: 任何情况先发停止。武装态按下=停止+取消使能+解除武装;
+//     已失能态再按=受监督收回到下限位(服务端门禁: 失能+空闲+已确认帧);
+//     收回中再按=停止(中止收回)。再动须按RB
 //   Y  buttons[3]=单独确认坐标(RB已含, 备)
 //   X 与十字键不映射。
 //
@@ -58,20 +59,17 @@ public:
     pnh.param<double>("lift_dir_sign", lift_dir_sign_, 1.0);  // 方向反了取 -1
     pnh.param<int>("btn_lift_confirm", btn_lift_confirm_, 3);  // Y
     pnh.param<int>("btn_lift_enable", btn_lift_enable_, 5);    // RB 确认+使能
-    pnh.param<int>("btn_lift_disable", btn_lift_disable_, 4);  // LB 停止+失能
-    pnh.param<int>("btn_lift_home", btn_lift_home_, 0);        // 双击A 收回到下限位
-    pnh.param<double>("home_double_s", home_double_s_, 0.4);   // 双击窗口
+    pnh.param<int>("btn_lift_disable", btn_lift_disable_, 4);  // LB 停止+失能/收回
     // /joy 新鲜度: 超过该时长没收到帧视为手柄掉线。
     // 要求 joy_node 的 autorepeat_rate(见joy_data.launch)明显快于该值。
     pnh.param<double>("joy_timeout", joy_timeout_, 0.5);
 
     for (int index : {axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_,
                       axis_lift_up_, axis_lift_down_, btn_mode_normal_, btn_mode_mecanum_,
-                      btn_lift_confirm_, btn_lift_enable_, btn_lift_disable_, btn_lift_home_})
+                      btn_lift_confirm_, btn_lift_enable_, btn_lift_disable_})
       if (index < 0) throw std::invalid_argument("negative joy index");
     if (!(lift_trigger_below_ > -1.0 && lift_trigger_below_ < 1.0) ||
         std::abs(lift_dir_sign_) != 1 ||
-        !(home_double_s_ >= 0.2 && home_double_s_ <= 1.0) ||
         !(joy_timeout_ > 0 && joy_timeout_ <= 0.5) ||
         !(vlinear_ > 0 && vlinear_ <= 0.5) || !(vangular_ > 0 && vangular_ <= 1.0))
       throw std::invalid_argument("invalid joy mapping, speed or timeout");
@@ -113,7 +111,6 @@ private:
   {
     base_active_ = false;
     lift_dir_ = 0;
-    pending_a_ = -1;
     need_neutral_ = true;
     publishCommands();
   }
@@ -209,12 +206,19 @@ private:
       if (disable_edge)
       {
         publishCommands();  // 立即零速(底盘+升降)
-        callTrigger(halt_cli_, "keyboard_stop");
-        callDisable();
-        armed_ = false;
-        pending_a_ = -1;
-        neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
-        ROS_INFO("LB: stop + disable all; press RB to re-arm");
+        callTrigger(halt_cli_, "keyboard_stop");  // 任何情况先请求停(收回中=中止收回)
+        if (armed_)
+        {
+          callDisable();
+          armed_ = false;
+          neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
+          ROS_INFO("LB: stop + disable all; press RB to re-arm, LB again to home");
+        }
+        else
+        {
+          // 已失能态再按LB: 受监督收回到下限位(服务端门禁: 失能+空闲+已确认帧)
+          callTrigger(home_cli_, "home_to_lower_limit");
+        }
       }
       return;
     }
@@ -235,17 +239,8 @@ private:
         continue;  // 只看 0->1 跳变
       if ((int)i == btn_mode_normal_)
       {
-        // A键: 单击=普通转向(延迟等第二击), 双击=受监督收回到下限位
-        if (pending_a_ >= 0 && now - pending_a_ <= home_double_s_)
-        {
-          pending_a_ = -1;
-          if (base_active_ || trig_dir)
-            ROS_WARN("home needs neutral sticks and released triggers; ignored");
-          else
-            callTrigger(home_cli_, "home_to_lower_limit");
-        }
-        else
-          pending_a_ = now;
+        mec_mode_ = false;
+        ROS_INFO("mode: normal steering");
       }
       else if ((int)i == btn_mode_mecanum_)
       {
@@ -265,13 +260,6 @@ private:
     const double now = ros::SteadyTime::now().toSec();
     publishKeyboardPermit(now - last_frame_ > joy_timeout_ && now >= neutral_until_
                           && !base_active_ && !lift_dir_ && !lift_was_active_);
-    // 单击A的落实: 双击窗口已过仍无第二击
-    if (pending_a_ >= 0 && now - pending_a_ > home_double_s_)
-    {
-      pending_a_ = -1;
-      mec_mode_ = false;
-      ROS_INFO("mode: normal steering");
-    }
     // 此处只能检测 /joy 断流，不能识别接收器仍在重发旧状态的无线掉线。
     if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
     {
@@ -382,8 +370,7 @@ private:
   std::string lift_ns_;
   int axis_lift_up_, axis_lift_down_;
   double lift_trigger_below_, lift_dir_sign_;
-  int btn_lift_confirm_, btn_lift_enable_, btn_lift_disable_, btn_lift_home_;
-  double home_double_s_ = 0.4, pending_a_ = -1;
+  int btn_lift_confirm_, btn_lift_enable_, btn_lift_disable_;
   size_t need_axes_, need_buttons_;
 
   bool mec_mode_ = false;

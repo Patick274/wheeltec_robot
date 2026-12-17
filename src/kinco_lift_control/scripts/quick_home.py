@@ -67,17 +67,34 @@ class HomeClient:
                 rospy.logerr('Home rejected: %s', result.message)
                 banner(False, '收回请求被拒绝: ' + result.message)
                 return 1
-            rospy.loginfo('Home accepted; waiting for fresh lower-limit and standstill feedback.')
+            rospy.loginfo('Home accepted; waiting for recovery engagement.')
+            # 服务处理(使能握手)期间发布的状态帧仍是recovering=False,直接看守会把
+            # 启动中帧误判为"未进入recovery"并stop误杀(2026-12-17实机复现);
+            # 先等recovering出现(或已坐下限位的空跑完成),再进入完成看守.
+            engaged = False
+            while not rospy.is_shutdown() and time.monotonic() - started < 5:
+                state, _ = self.snapshot()
+                if state.get('recovering'):
+                    engaged = True
+                    break
+                if not state.get('busy') and not state.get('enabled') and state.get('lower_limit'):
+                    complete = True
+                    rospy.loginfo('Home complete: lower limit active, stopped and disabled.')
+                    banner(True, '已回位: 新鲜反馈确认下限位有效、停稳且撤使能。')
+                    return 0
+                time.sleep(0.05)
+            if not engaged:
+                raise RuntimeError('Home did not enter recovery; inspect /lift/status.')
+            rospy.loginfo('Home engaged; waiting for fresh lower-limit and standstill feedback.')
             while not rospy.is_shutdown() and time.monotonic() - started < 1810:
                 state, stamp = self.snapshot()
-                if stamp > started:
-                    if not state.get('busy') and not state.get('enabled') and state.get('lower_limit'):
-                        complete = True
-                        rospy.loginfo('Home complete: lower limit active, stopped and disabled.')
-                        banner(True, '已回位: 新鲜反馈确认下限位有效、停稳且撤使能。')
-                        return 0
-                    if not state.get('recovering'):
-                        raise RuntimeError('Home interrupted or did not enter recovery; inspect /lift/status.')
+                if not state.get('busy') and not state.get('enabled') and state.get('lower_limit'):
+                    complete = True
+                    rospy.loginfo('Home complete: lower limit active, stopped and disabled.')
+                    banner(True, '已回位: 新鲜反馈确认下限位有效、停稳且撤使能。')
+                    return 0
+                if not state.get('recovering'):
+                    raise RuntimeError('Home interrupted; inspect /lift/status.')
                 time.sleep(0.05)
             raise RuntimeError('Home client shutdown/timeout; requesting stop.')
         except (rospy.ROSException, rospy.ServiceException, RuntimeError, ValueError) as exc:

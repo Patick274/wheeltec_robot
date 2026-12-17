@@ -155,32 +155,27 @@ int main(int argc,char** argv) {
     return calls!=std::vector<std::string>(1,CONFIRM);
   }
   const std::string HOME="/lift/home_to_lower_limit";
-  if(name=="double_a_home"){
-    // 双击A(0.3s内第二击): 调用受监督收回一次; 不误触模式切换
-    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();
-    clock_s+=0.3;
-    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();
-    if(std::count(calls.begin(),calls.end(),HOME)!=1) return 1;
-    clock_s+=0.5; tick();
-    if(std::count(calls.begin(),calls.end(),HOME)!=1) return 2;
-    return 0;
+  if(name=="lb_lb_home"){
+    // RB武装 → LB(停止+失能) → 再LB(受监督收回到下限位)
+    msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();
+    msg.buttons[4]=1; frame(); msg.buttons[4]=0; frame();
+    msg.buttons[4]=1; frame(); msg.buttons[4]=0; frame();
+    std::vector<std::string> want={CONFIRM,ENABLE,STOP,ENABLE,STOP,HOME};
+    return calls!=want;
   }
   // RB武装(确认+使能), 此后推杆/扳机生效
   msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();
   msg.axes[1]=1; msg.axes[5]=-1; frame();
   if(speed<=0 || direction!=1) return 3;
-  if(name=="single_a_mode"){
+  if(name=="a_mode"){
     msg.axes[1]=0; msg.axes[5]=0; frame();      // 回中
     msg.buttons[1]=1; frame(); msg.buttons[1]=0; frame();  // B -> 麦轮
     msg.axes[0]=1; frame();                      // 转向杆: 麦轮模式走linear.y
     if(liny==0 || angz!=0) return 1;
-    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();  // 单击A
-    clock_s+=0.2; tick();                        // 窗口未过, 仍是麦轮
-    if(liny==0 || angz!=0) return 2;
-    clock_s+=0.3; tick();                        // 窗口过, 落实普通转向(布局在下一帧刷新)
+    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();  // A 单击=普通(立即,下一帧刷新布局)
     frame();
-    if(angz==0 || liny!=0) return 3;
-    if(std::count(calls.begin(),calls.end(),HOME)) return 4;  // 单击不触发收回
+    if(angz==0 || liny!=0) return 2;
+    if(std::count(calls.begin(),calls.end(),HOME)) return 3;  // A不触发收回
     msg.axes[0]=0; frame();
     return 0;
   }

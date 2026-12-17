@@ -1,0 +1,98 @@
+# 工作日志 2026-12-17(凌晨,KIMI): quick_home问题根因定位(CAN物理层) + LB→LB收回新方案已部署 + 收回因硬件不稳定仍未完成
+date: '2026-12-17'
+robot: wheeltec senior + Kinco FD125升降柱
+scope: 解决quick_home(收回到下限位)反复失败问题; 手柄键位改LB→LB; 定位系统性不稳定根因
+现场: 轮子架空; CAN/手柄无线链路均不稳定(详见根因)
+
+结论速览:
+  quick_home逻辑本身无缺陷。18:38曾完整跑通(RB→LB→双击A,门禁全过,89mm开始正常下降),
+  但约35秒后lift节点被杀。连环故障的根=CAN物理层随机中断: Kvaser内核反复报
+  "Tx URB aborted (-32)"(23:46/23:48/23:49/00:05/00:09/00:13/00:22:50/00:23:13),
+  每次中止→SDO超时→会话毒化(canopen.py poisoned)→lift节点报"CAN session invalid"残废
+  →(叠加进程组SIGINT死亡,见悬案)→服务重启→坐标参考丢失→下次又是未确认态→永远差一步。
+  软复位(unbind/bind)与物理拔插均只能买几分钟健康窗口,abort复发,未根治。
+
+硬件嫌疑排序(待万用表/示波器,用户侧):
+  1. CAN终端电阻失效: 断电测CANH-CANL应≈60Ω(两端120Ω并联),开路/单端会导致随机仲裁失败
+  2. 升降线束CANH/CANL: 与2026-11编码器通路悬案(2601)同一束线,可能有隐性断点/压接不良
+  3. 驱动器24V逻辑供电: 电机拉流时跌落→驱动器不应答→Kvaser TX失败; 空载时也有abort,
+     说明不纯是电机扰动,更支持1/2的线缆/终端嫌疑
+  4. Kvaser Leaf Light v2本体(换件交叉验证排最后)
+
+手柄震动/灯闪/失控完整解释(用户三连问):
+  - 震动+灯闪=手柄本体无线断连/重连提示 + 内核xpad驱动每次重枚举时的通电自检震动;
+    我方FF早已置空(dev_ff=""),不可能是我方触发; 与电机机械传导无关(手柄远离电机也震)
+  - 失控=接收器USB反复断开重连(内核实录23:50:38-42连续3次,全天144条disconnect),
+    /joy停更→控制端0.5s断流急停锁定,回中+链路稳定才解锁
+  - 风暴触发点: 手柄自动休眠/唤醒周期; 操作纪律=用着持续用、用完直接关机(关机是干净断开)、
+    别闲置到自动休眠; 按键前看灯,灯闪等3-5秒稳了再按; 换电池; 注意机上mt76x2u WiFi狗同2.4G频段
+  - 双击A时代没有反馈: 调用其实都到了服务,全因门禁被拒(enabled/未确认),只在rosout可见——
+    本次LB→LB方案把"先失能"做进了同一个键,结构上消除了误按序列
+
+LB→LB收回新方案(已实施+测试+部署,替代双击A):
+  语义: LB任何情况先发keyboard_stop(收回中按=中止收回); 武装态按=停止+取消使能+解除武装;
+        已失能态再按=home_to_lower_limit; 服务端门禁(失能+空闲+已确认帧)不变,拒绝只在日志
+  改动: control.cpp(移除双击A/pending_a_/home_double_s_/btn_lift_home_,LB分支),
+        joy_callbacks.cpp(用例lb_lb_home/a_mode替代double_a_home/single_a_mode),
+        joy_control.launch×2(参数清理),explain.yaml, start_all_joy.launch注释
+  验证: 控制套件262/262全过; 已重启部署(11节点); A键恢复单击模式切换
+
+SIGINT悬案(未闭合,交GPT):
+  lift_node三次以signal_shutdown[atexit]+exit1退出(无traceback无fatal),master在2.4秒后
+  收到"keyboard interrupt"; 符合进程组SIGINT或roslaunch级联。已排除: 代码shutdown路径/
+  抽象锁绑定竞争/systemd stop命令(无history)/重复节点注册(master.log无same-name)。
+  新线索: 死亡时间与CAN abort/手柄flap高度相邻,疑USB级联(设备全断→会话OSError→
+  主循环抛异常→SystemExit(1)),但logfatal缺失环节未解释。建议GPT在canopen/lift_node
+  主循环加"退出原因"日志(捕获层记录异常类型),下次自然捕获。
+
+当前状态:
+  CAN=False(00:2x又毒化), lift停~331mm(用户已RB确认+LB失能,收回第二按因手柄flap未送达);
+  /joy链路当时稳定(30Hz); 服务active; 已部署LB→LB新二进制
+  代码改动未提交(用户手动提交); 日志为本文件
+
+明日/恢复后操作顺序:
+  1. 硬件先行: 万用表断电测CAN终端(≈60Ω),摇线复测; 查升降线束接插; 必要时装终端电阻
+  2. 链路稳后: RB(重锚+确认+使能) → LB(失能) → 再LB(收回) → 到位lower_limit=True后
+     rosservice call /lift/reference_here 物理对零
+  3. 软件加固(交GPT): canopen会话毒化改为指数退避重连(可恢复),而非一次性残废;
+     lift节点退出原因日志; preflight增加CAN会话活性检查(不只can0 UP)
+  4. 手柄: 新电池+避免自动休眠; 若flap仍频发,换接收器USB口(离开1-2.2 hub)或加延长线远离机身
+  5. 悬案复跑: 若lift再被杀,第一时间导出 master.log/lift-*.log/roslaunch-*.log 三包给GPT
+
+---
+
+# 续: 2026-12-17 01:0x-01:2x(KIMI) 强行收回成功 + quick_home客户端竞态根因修复
+
+收回结果(用户指示强行收回,接受CAN不稳定风险):
+  已回位: lower_limit=true, enabled=false, referenced=true, position_mm=0.0,
+  到位计数52910(vs标定lower=54908, 差1998counts≈0.07mm, 开关回差正常, 在1mm容差内)。
+  下降233.7mm全程~62s@100rpm, 无故障无EMCY, CAN链路本次全程稳定(运气, 硬件根因未修)。
+
+两次quick_home失败的分别根因(都不是home逻辑本身):
+  1. 第一次"disabled,idle axis and confirmed frame"=frame_confirmed=false
+     ——节点重启丢内存确认态(12-02悬空丢确认死锁的复发形态)。
+  2. 第二次"timeout waiting for service"=主栈根本没在跑: 手柄接收器未插入
+     (udev名wheeltec_gamepad缺失)→systemd preflight第1项卡60s反复重试→
+     quick_home自建空master。接收器lsusb都看不到(045e:028e不在)。
+
+强行收回实际路径(绕开手柄,全官方监督链路):
+  systemctl --user stop wheeltec-joy-robot(停空转的preflight循环) →
+  nohup roscore(常驻master,避终端绑死) →
+  roslaunch all_control_command start_all.launch keyboard:=false(底盘+lift,无手柄) →
+  rosservice call /lift/reference_from_frame(悬空重锚,frame_confirmed=true) →
+  直接rosservice call /lift/home_to_lower_limit(绕开有竞态的客户端) →
+  到位后 rosservice call /lift/reference_here(物理对零) →
+  手动栈干净退场(SIGINT roslaunch→节点close→再杀roscore), systemd服务保持停止。
+
+新发现并修复: quick_home客户端竞态误杀(scripts/quick_home.py):
+  客户端started时间戳打在RPC之前, 而home服务处理(使能握手)需~100ms+,
+  期间10Hz状态帧仍是recovering=False; RPC返回后首个stamp>started的帧
+  就是这种启动中帧→误判"未进入recovery"→finally块调stop→服务端刚启动的
+  home被"Operator stop"锁存掐死。01:11:24实机复现(accepted后8ms误杀),
+  昨日18:38跑通纯按时序运气。修复: 先等recovering出现(5s窗,含已坐下限位
+  空跑直接完成分支)再进入完成看守。测试262/262全过。
+
+现场终态:
+  柱子坐物理下限位+已对零+未使能+无锁存; 所有ROS进程已停;
+  systemd服务wheeltec-joy-robot已停(恢复使用: 插接收器→robot_start)。
+  CAN终端电阻/线束硬件检查仍未做(上方第1项), 手柄接收器物理未插。

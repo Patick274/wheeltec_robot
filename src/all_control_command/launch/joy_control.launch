@@ -21,13 +21,12 @@
        <param name="axis_lift_down"     type="int"      value="2"/>
        <param name="lift_trigger_below" type="double"   value="0.0"/>
        <param name="lift_dir_sign"      type="double"   value="1.0"/>
-       <!--RB=一键确认坐标+使能(底盘武装+升降确认/重锚/使能), LB=停止+失能(all),
-           Y=单独确认坐标(备), 双击A=受监督收回到下限位(需先LB失能), X与十字键不映射-->
+       <!--RB=一键确认坐标+使能(底盘武装+升降确认/重锚/使能), LB=停止+失能/收回
+           (任何情况先发停止; 武装态=停止+失能, 已失能态再按=受监督收回到下限位, 收回中=中止),
+           Y=单独确认坐标(备), X与十字键不映射-->
        <param name="btn_lift_confirm"   type="int"      value="3"/>
        <param name="btn_lift_enable"    type="int"      value="5"/>
        <param name="btn_lift_disable"   type="int"      value="4"/>
-       <param name="btn_lift_home"      type="int"      value="0"/>
-       <param name="home_double_s"      type="double"   value="0.4"/>
        <!--/joy超过该时长未更新视为手柄掉线, 底盘+升降一起归零-->
        <param name="joy_timeout"        type="double"   value="0.5"/>
        <remap from="cmd_vel" to="cmd_vel_teleop"/>

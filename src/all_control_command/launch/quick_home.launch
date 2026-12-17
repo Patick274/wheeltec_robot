@@ -7,8 +7,11 @@
        不再接受旧的cruise_rpm/approach_rpm参数;速度由lift节点配置控制。
   -->
   <arg name="lift_namespace" default="/lift"/>
+  <!-- check_only:=true 仅订阅反馈做预检，不调用任何服务。 -->
+  <arg name="check_only" default="false"/>
   <node pkg="kinco_lift_control" type="quick_home.py" name="quick_home"
         output="screen" required="true">
     <param name="lift_namespace" value="$(arg lift_namespace)"/>
+    <param name="check_only" type="bool" value="$(arg check_only)"/>
   </node>
 </launch>

@@ -114,12 +114,60 @@ class NodeWiringTests(unittest.TestCase):
         self.assertEqual(self.node.axis.command_rpm, 0)
         self.assertTrue(self.node.axis.armed)
 
+    def _stopping_keyboard(self):
+        self.assertTrue(self.node.confirm_keyboard(None).success)
+        self.assertTrue(self.node.enable_keyboard(Message(True)).success)
+        self.assertTrue(self.node.keyboard_stop(None).success)
+        return self.node.axis
+
+    def test_lb_waits_for_measured_standstill_then_allows_rb(self):
+        axis = self._stopping_keyboard()
+        original = axis.poll
+        def decelerating():
+            original()
+            axis.busy = True
+        polls = iter([decelerating, original, original])
+        with patch.object(axis, 'poll', side_effect=lambda: next(polls)()) as poll:
+            response = self.node.enable_keyboard(Message(False))
+        self.assertTrue(response.success, response.message)
+        self.assertEqual(poll.call_count, 3)
+        self.assertFalse(axis.armed)
+        self.assertTrue(self.node.confirm_keyboard(None).success)
+        self.assertTrue(self.node.enable_keyboard(Message(True)).success)
+
+    def test_lb_timeout_does_not_force_disable(self):
+        axis = self._stopping_keyboard()
+        axis.busy = True
+        with patch.object(axis, 'poll'), patch.object(axis, 'disable') as disable:
+            response = self.node.enable_keyboard(Message(False))
+        self.assertFalse(response.success)
+        self.assertIn('Standstill', response.message)
+        disable.assert_not_called()
+        self.assertTrue(axis.armed)
+
+    def test_new_direction_cancels_pending_lb_even_after_release(self):
+        axis = self._stopping_keyboard()
+        axis.busy = True
+        def next_command(_):
+            self.node.keyboard_cb(Message(1))
+            self.node.keyboard_cb(Message(0))
+        with patch.object(axis, 'poll'), patch.object(axis, 'disable') as disable, \
+                patch('time.sleep', side_effect=next_command):
+            response = self.node.enable_keyboard(Message(False))
+        self.assertFalse(response.success)
+        self.assertIn('cancelled', response.message)
+        disable.assert_not_called()
+
     def test_status_contains_keyboard_and_duty_fields(self):
         self.node.axis.poll()
         self.node.publish()
         payload = self.node.status_pub.publish.call_args.args[0].data
         state = json.loads(payload)
         self.assertTrue(state['simulate'])
+        self.assertEqual(state['startup_counts'], state['position_counts'])
+        self.assertEqual(state['session_id'], self.node.session_id)
+        self.assertFalse(state['drive_enabled'])
+        self.assertEqual(state['velocity_rpm'], 0)
         self.assertIn('commanded_rpm', state)
         self.assertIn('motion_budget_remaining_s', state)
 
@@ -228,6 +276,25 @@ class KeyboardClientTests(unittest.TestCase):
     def test_startup_never_enables(self):
         self.assertFalse(self.proxies['/lift/enable_keyboard'].called)
         self.assertFalse(self.proxies['/lift/confirm_keyboard_coordinates'].called)
+
+    def test_idle_keyboard_does_not_cancel_supervised_home(self):
+        self.status(enabled=False)
+        self.client.publish_current()
+        self.status(recovering=True)
+        self.client.publish_current()
+        self.client.pub.publish.assert_not_called()
+        self.client.action('stop')
+        self.client.halt.assert_called_once_with()
+
+    def test_quick_home_explains_each_blocker(self):
+        check = load_script('quick_home').HomeClient.check_ready
+        ready = dict(enabled=False, busy=False, frame_confirmed=True)
+        check(ready)
+        for field in ready:
+            with self.assertRaisesRegex(RuntimeError, field):
+                check(dict(ready, **{field: not ready[field]}))
+        with self.assertRaisesRegex(RuntimeError, '1467307'):
+            check(dict(ready, frame_confirmed=False, position_counts=1467307))
 
     def test_arrows_require_fresh_enabled_mode(self):
         self.client.action('up')

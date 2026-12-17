@@ -321,7 +321,7 @@ public:
         }
         if (first_fault)
         {
-          ROS_ERROR("Couldn't open joystick %s. Will retry every second.", joy_dev_.c_str());
+          ROS_INFO("No joystick available at %s; waiting for optional input.", joy_dev_.c_str());
           first_fault = false;
         }
         sleep(1.0);
@@ -582,7 +582,9 @@ public:
           joy_msg.header.stamp = ros::Time(0);
           pub_.publish(joy_msg);
         }
-        ROS_ERROR("Connection to joystick device lost unexpectedly. Will reopen.");
+        ROS_WARN("Joystick signal lost. Waiting for reconnect.");
+        // 先立即通知断连，再给内核时间撤销设备节点，避免反复打开同一失效句柄。
+        ros::WallDuration(0.3).sleep();
       }
     }
 

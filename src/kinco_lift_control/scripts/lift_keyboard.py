@@ -57,6 +57,10 @@ class LiftKeyboard:
     def publish_current(self):
         if not self.permit.allowed():
             return
+        # 空闲客户端不得用周期零值取消受监督收回，显式停止仍走 keyboard_stop。
+        if not self.direction and (not self.status.get('enabled') or
+                                   self.status.get('control_mode') != 3 or self.status.get('recovering')):
+            return
         if (not self.fresh() or self.last_arrow is None or
                 time.monotonic() - self.last_arrow > self.release_timeout):
             self.direction = 0

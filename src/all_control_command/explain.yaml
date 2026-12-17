@@ -28,12 +28,17 @@
 #     旧分体键盘仍可用: rosrun kinco_lift_control lift_keyboard.py
 #                    + roslaunch wheeltec_robot_rc keyboard_teleop.launch
 # quick_home.launch              ★ 受监督收回客户端(12-03替换直连CAN旧版)
+#     只读预检命令（须同步新版 launch、quick_home.py 和 lift_node.py）
+#       roslaunch all_control_command quick_home.launch check_only:=true
+#     该模式只订阅状态，至少收到两帧才判断，不建立收回或停机服务客户端。
+#     以下为实际收回流程。省略 check_only 参数将执行收回，预检不构成授权。
 #     先启动: roslaunch start_all.launch keyboard:=false
 #     保留底盘真实反馈和lift节点,不运行其他键盘/KS3/直连CAN控制客户端。
 #     现场闭环上下限位并显式开放门禁;确认编码器帧连续有效,调用
 #       rosservice call /lift/reference_from_frame "{}"
 #     如果已在下限位,改用reference_here;未知坐标不可强制重锚。
 #     再执行: roslaunch quick_home.launch
+#     节点重启后先核对真实物理位置与原点，计数有跳变时禁止重锚。RB 不自动重锚。
 #     默认全程100rpm,由lift节点的home_cruise_rpm/home_approach_rpm控制速度。
 #     继承正式节点互锁和节点保护;需要下限位、停稳且撤使能反馈才报告完成。
 #     中断/断更时尽力调用/lift/stop;停止请求仍须以实际反馈确认。
@@ -65,9 +70,10 @@
 #   安装时已 enable + loginctl enable-linger(免登录自启), 服务文件在
 #   ~/.config/systemd/user/wheeltec-joy-robot.service
 #   自检(scripts/robot_preflight.sh, 失败则10s后systemd自动重试, 热插可恢复):
-#     1.手柄接收器(/dev/input/wheeltec_gamepad, udev规则045e:028e固定名)
-#     2.can0已UP  3.底盘串口/dev/wheeltec_controller  4.工作区已构建
-#     5.无残留rosmaster/roslaunch(防2026-12-10同名互挤的坑)
+#     1.can0已UP  2.底盘串口/dev/wheeltec_controller  3.工作区已构建
+#     4.无残留rosmaster/roslaunch(防2026-12-10同名互挤的坑)
+#     手柄接收器可选。启动后监听热插拔，无手柄不自动授权服务器。
+#     只启动本体可选 start_all.launch keyboard:=false，与自启整栈二选一。
 #   常用命令:
 #     systemctl --user status wheeltec-joy-robot   # 看状态
 #     systemctl --user stop wheeltec-joy-robot     # 停止服务，机械停稳须独立确认

@@ -130,6 +130,7 @@ class LiftController:
         self.error_status2 = 0
         self.keyboard_confirmed = False
         self.frame_confirmed = False
+        self.manual_generation = 0  # 使能、方向或新停止请求均使上次待失能请求失效。
         self.position_halting = self.position_halted = False
         self.halt_started = None
         self.key_direction = 0
@@ -152,11 +153,13 @@ class LiftController:
         self.upper_escape_drift_since = None
         self.budget = MotionBudget(config.budget_seconds, config.cooldown_seconds)
         self.feedback_position = self.feedback_time = None
+        self.startup_counts = None
         self.stop_event = threading.Event()
         self.closed = False
         # 接管标志:本会话首次试图改变驱动器状态之前置位;纯只读会话退出不得写驱动器.
         self.took_control = False
         self.home_active = False
+        self.home_interrupted = False
         # 只记录close路径的停机回执,不代表电机已停稳;停稳只能由反馈确认.
         self.stop_confirmed = False
         self.guard_thread = threading.Thread(target=self._guard_loop, daemon=True)
@@ -291,6 +294,8 @@ class LiftController:
             if self.word & 8 or self.error_status or self.error_status2 or self.sdo.emcy:
                 raise LiftError('Drive fault: SW=0x{:04X}, error=0x{:04X}, error2=0x{:04X}, EMCY=0x{:04X}'.format(
                     self.word, self.error_status, self.error_status2, self.sdo.emcy))
+            if self.startup_counts is None:
+                self.startup_counts = self.position  # 诊断用，首帧绝不作为参考。
             if self.armed:
                 self._check_interlock()
                 if self.cfg.zones and self.frame_confirmed:
@@ -357,7 +362,9 @@ class LiftController:
         使能中途失败时驱动器状态不确定:took_control已置位,进程退出由failsafe覆盖,
         运行中由节点_run在guard_active/poisoned时转fail处理.
         """
+        self.manual_generation += 1
         self.control_mode = mode
+        self.home_interrupted = False
         # 先进入运行就绪,避免接管其他软件遗留的运动模式或目标.
         self._write(0x6040, 0x0006)
         self._wait_word(lambda w: w & 0x6F == 0x21)
@@ -552,6 +559,8 @@ class LiftController:
                 raise LiftReject('Home requires a disabled, idle, non-faulted axis.')
             self._check_escape_interlock()
             self.poll()
+            if self.word & 4:
+                raise LiftReject('Drive reports operation enabled despite idle session; inspect control ownership.')
             lower, upper = self._limits()
             if upper:
                 raise LiftError('Upper or both travel limits active; inspect wiring before home.')
@@ -594,6 +603,32 @@ class LiftController:
         self.command_rpm = -rpm
         self.recover_velocity = -self.cfg.velocity_raw(rpm)
         self._write(0x60FF, self.recover_velocity, size=4, signed=True)
+
+    def interrupt_home(self):
+        """RB 显式接管受监督收回。保留可信参考，零速后由原失能流程确认停稳。"""
+        with self.lock:
+            if self.latched or not self.frame_confirmed:
+                raise LiftReject('Cannot resume manual control with a fault or unconfirmed frame.')
+            if not self.recovering:
+                if (self.home_interrupted and self.armed and self.control_mode == 3
+                        and not self.command_rpm and not self.key_direction and not self.stopping):
+                    return  # 上次RB已取消下降，但停稳等待超时，本次仅重试失能确认。
+                if self.armed or self.busy or self.stopping:
+                    raise LiftReject('No supervised home to interrupt; inspect axis state.')
+                return  # 收回已完成，允许同一次RB继续确认和使能。
+            if not self.home_active or not self.armed or self.control_mode != 3:
+                raise LiftReject('Only supervised full home can be interrupted with RB.')
+            self.poll()
+            self._write(0x60FF, 0, size=4, signed=True)
+            self.manual_generation += 1
+            self.recovering = self.home_active = False
+            self.home_interrupted = True
+            self.recover_velocity = self.command_rpm = self.key_direction = 0
+            self.key_time = None
+            self.neutral_required = True
+            self.keyboard_confirmed = True
+            self.busy = abs(self.velocity) > self.cfg.velocity_raw(1)
+            self.last_error = 'Home interrupted by RB; waiting for measured standstill.'
 
     def _recover_poll(self):
         """恢复下行的周期监督:到限位后清零速度,确认停稳再撤使能.
@@ -938,6 +973,7 @@ class LiftController:
     def operator_halt(self):
         """跨模式普通停车;位置模式用bit8暂停,不取消使能,也不恢复旧任务."""
         with self.lock:
+            self.manual_generation += 1
             if self.upper_escape_phase:
                 self._halt_upper_escape('Upper escape cancelled by operator; confirming standstill.')
             elif self.recovering:
@@ -1001,6 +1037,7 @@ class LiftController:
                 stationary = not self.cfg.counts or abs(self.velocity) <= self.cfg.velocity_raw(1)
                 self.keyboard_halt('Keyboard neutral', require_neutral=not stationary)
                 return
+            self.manual_generation += 1
             self.cfg.validate_motion(require_travel=False)
             if not self.cfg.keyboard_enabled or not self.keyboard_confirmed:
                 raise LiftReject('Keyboard configuration/session is not confirmed.')
@@ -1087,6 +1124,8 @@ class LiftController:
             self.poll()
             if self.busy or self.stopping:
                 raise LiftReject('Stop first, then confirm stationary before disabling.')
+            if self.word & 4 and not (self.armed or self.guard_active):
+                raise LiftReject('Drive enabled outside this session; disable not confirmed.')
             if self.armed or self.guard_active:
                 self._write(0x6040, 0x0006)
                 self._wait_word(lambda w: not w & 4)
@@ -1123,6 +1162,8 @@ class LiftController:
         height_mm = self._height(self.position)
         initial = self.cfg.initial_top_height
         return dict(connected=self.connected and not self.sdo.poisoned,
+                    startup_counts=self.startup_counts, drive_enabled=bool(self.word & 4),
+                    velocity_rpm=(self.velocity * 1875 / (512 * self.cfg.counts) if self.cfg.counts else None),
                     enabled=self.armed, busy=self.busy or self.stopping, stopping=self.stopping,
                     referenced=self.reference is not None,
                     position_counts=self.position, position_mm=self._height(self.position),

@@ -45,6 +45,16 @@ class HomeTests(unittest.TestCase):
         self.assertLess(max(map(abs, self.speeds())), self.cfg.velocity_raw(101))
         self.assertTrue(self.axis.guard_active)
 
+    def test_unowned_drive_enabled_blocks_home_and_false_disable_ack(self):
+        self.bus.od[(0x6041, 0)][2] = 0x37
+        with self.assertRaisesRegex(LiftReject, 'operation enabled'):
+            self.start()
+        self.assertTrue(self.axis.status()['drive_enabled'])
+        with self.assertRaisesRegex(LiftReject, 'outside this session'):
+            self.axis.disable()
+        self.assertFalse(self.axis.took_control)
+        self.assertEqual(self.speeds(), [])
+
     def test_default_is_100rpm_and_cancel_does_not_resume(self):
         self.start()
         self.assertEqual(self.bus.od[(0x60FF, 0)][2], -self.cfg.velocity_raw(100))
@@ -52,6 +62,34 @@ class HomeTests(unittest.TestCase):
         self.axis.poll()
         self.assertFalse(self.axis.recovering)
         self.assertFalse(self.bus.enabled)
+
+    def test_rb_interrupt_retains_frame_and_allows_manual_reenable(self):
+        self.start()
+        self.axis.interrupt_home()
+        self.axis.interrupt_home()  # 允许停车后重试停稳确认，不恢复回位。
+        self.assertFalse(self.axis.recovering)
+        self.assertFalse(self.axis.home_active)
+        self.assertFalse(self.axis.latched)
+        self.assertTrue(self.axis.frame_confirmed)
+        self.assertEqual(self.bus.od[(0x60FF, 0)][2], 0)
+        self.axis.poll()
+        self.axis.disable()
+        self.axis.confirm_keyboard_coordinates()
+        self.axis.enable(keyboard=True)
+        self.assertTrue(self.axis.armed)
+        self.assertEqual(self.axis.control_mode, 3)
+        self.assertEqual(self.axis.command_rpm, 0)
+
+    def test_rb_interrupt_never_clears_fault_or_unknown_frame(self):
+        self.start()
+        self.axis.stop()
+        with self.assertRaises(LiftReject):
+            self.axis.interrupt_home()
+        self.assertTrue(self.axis.latched)
+        self.axis.latched = False
+        self.axis.frame_confirmed = False
+        with self.assertRaises(LiftReject):
+            self.axis.interrupt_home()
 
     def test_explicit_cruise_is_reduced_before_entering_terminal_zone(self):
         self.bus.position = 150 * 65536 / 2.25
@@ -208,6 +246,29 @@ class HomeNodeTests(unittest.TestCase):
         self.assertFalse(self.node.base_permission(self.node.axis.status()))
         self.assertTrue(self.node.axis.recovering)
         self.assertTrue(self.node.axis.guard_active)
+
+    def test_rb_service_stops_home_disables_then_allows_enable(self):
+        self.assertTrue(self.node.home_to_lower_limit(None).success)
+        response = self.node.interrupt_home(None)
+        self.assertTrue(response.success, response.message)
+        self.assertFalse(self.node.axis.armed)
+        self.assertFalse(self.node.axis.recovering)
+        self.assertFalse(self.node.axis.latched)
+        self.assertTrue(self.node.confirm_keyboard(None).success)
+        self.assertTrue(self.node.enable_keyboard(wiring.Message(True)).success)
+
+    def test_rb_interrupt_retry_after_standstill_timeout(self):
+        self.assertTrue(self.node.home_to_lower_limit(None).success)
+        original = self.node.axis.poll
+        def still_decelerating():
+            original()
+            self.node.axis.busy = True
+        with patch.object(self.node.axis, 'poll', side_effect=still_decelerating):
+            self.assertFalse(self.node.interrupt_home(None).success)
+        self.assertFalse(self.node.axis.recovering)
+        self.assertFalse(self.node.axis.latched)
+        self.assertTrue(self.node.interrupt_home(None).success)
+        self.assertFalse(self.node.axis.armed)
 
     def test_wrong_lower_signal_stops_and_latches_through_ros_boundary(self):
         self.assertTrue(self.node.home_to_lower_limit(None).success)

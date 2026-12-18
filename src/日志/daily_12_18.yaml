@@ -93,3 +93,34 @@ exit1死亡追查:
   验证: 重启后回家35.8s/717样本/129mm全程零中止完成("Recovery complete at lower
     limit"), reference_here物理对零pos_mm=0.0。压合读数57595(与zones.lower=48049
     偏差0.33mm在容差内, 帧漂移仍在)。
+
+# ---------- 12-18凌晨第二波补充: CAN毒化拓扑实锤/弹簧蠕升/exit1死亡持续 ----------
+USB拓扑实锤(CAN毒化根因):
+  拓扑: Bus01→Hub(1-2)→Hub(1-2.2)→[Port4=kvaser(CAN,Dev11稳定) 与 Port2=xpad
+    (手柄,Dev125+反复重枚举)]。手柄~2秒disconnect/重枚举循环(syslog实锤,设备号
+    持续爬升,每次触发xpad自检震动=昨天"手柄震动"谜底)冲击同hub的kvaser →
+    "Tx URB aborted"(12-17日志连环) → CAN会话毒化 → lift或锁存("CAN session
+    invalid")或EBADF(OSError, poll内send失败) → systemd重建循环。
+  恢复: ip link up报Broken pipe(驱动通道死); USB unbind/bind(1-2.2.4)虚拟重插
+    成功, can0自动UP, 会话恢复connected=True。gui sudo弹窗方式可行
+    (SUDO_ASKPASS+DISPLAY=:1)。
+  待根治: 手柄换线/换口后重枚举暂停(Dev031稳定); 长期方案=手柄与kvaser分总线、
+    hub层级精简、hub autosuspend关闭、CAN终端电阻/线束/电源万用表查。
+
+弹簧蠕升特性(新操作特性, 两次实测):
+  quick_home失能后弹簧持续把柱推升: 底部压限位时约15mm/7min; 失能约10min累计
+    约191mm(推升随卸载加速)。即"回家失能"状态柱不保持位置, 数分钟后参考/限位语义
+    全部失效, 任何流程结束后要么保持使能要么预期柱会上爬。
+
+exit1死亡持续(5次新增, 仍未定):
+  新增: 00:56:48(systemd stop实锤=用户动作, signal-15+EBADF级联症状, 可解释);
+    01:09:08/01:34:17等4次同一谜团签名(干净atexit teardown+exit 1+无traceback+
+    无FATAL+无signal-15)。01:34:17那次重启仅40秒、无运动无按键、手柄已稳定,
+    排除LB/手柄循环/运动关联; 死亡间隔逐晚缩短(8min→40s)。当前一致机制仍未找到,
+    下一步：systemd unit加节点退出捕获wrapper(退出码/wstatus/signal记录)。
+  死亡#5的EBADF堆栈价值: poll→sdo.read→canopen.send→OSError(Errno 9),
+    run()内层except捕获fail锁存不退出; 证明EBADF只锁存不死, exit1另有路径。
+
+当前状态(01:40快照): 节点01:34:42重启, CAN健康(rebind后), 参考再丢(pos=6190724,
+    帧再漂+19.8mm), 测试被反复死亡阻断。编码器帧漂移序列:
+    …→107778→48049→57595(压合读数, 持续不稳)。

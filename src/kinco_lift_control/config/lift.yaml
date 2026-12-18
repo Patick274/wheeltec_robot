@@ -95,6 +95,8 @@ home_odom_spike_grace_s: 0.0
 base_linear_cmd_deadband_m_s: 0.001
 base_angular_cmd_deadband_rad_s: 0.002
 base_linear_noise_m_s: 0.005
-base_angular_noise_rad_s: 0.01
+# 2026-12-18 实测振停根因: EKF静止角速度偏置突发0.009~0.013rad/s(38%样本), 顶破0.01地板
+# 反复重置1s静止时钟→回家中止("5跑3中"来源); vx/vy远低于线速度地板无需调; 0.02留1.5×余量仍<运动阈值0.05.
+base_angular_noise_rad_s: 0.02
 base_linear_motion_m_s: 0.02
 base_angular_motion_rad_s: 0.05

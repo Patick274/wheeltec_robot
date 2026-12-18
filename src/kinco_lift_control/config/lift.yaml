@@ -53,15 +53,17 @@ keyboard_approach_rpm: 100.0
 # lower=54908为X3插回后下限位开关压合静止读数(60FD=0x20001稳定).
 # 2026-12-17晚 跨会话再漂+52870(会话内10s稳定±1计数; 压限位读数序列54908→52910→107778,
 # 编码器多圈可信度仍待硬件查电池/X4/线束/CAN终端电阻): 旧帧整体+52870平移,跨度不变.
-keyboard_lower_position_counts: 107778
+# 2026-12-18凌晨 帧再漂-59729(直连nudge_down实测压合trigger=47653/settle=48049;
+# 序列…→107778→48049, 编码器漂移持续, 硬件查因仍是最高优先): 旧帧整体-59729平移,跨度不变.
+keyboard_lower_position_counts: 48049
 # 2026-11-03 实机实测上限位开关: 键盘100rpm蠕行, 触发窗口[121676280,121686103],
 # 取中点121681191(≈4192.74mm, 以当日底部确认帧); 原平移推算值121708266偏高0.93mm.
 # 触发后机构静止在121685787; 全程见 现场记录/2026_11_03_seq1_status.csv.
 # 2026-11-30 随帧平移+502148→122183339(开关物理位置未变,仅编码器帧偏移).
 # 2026-12-17晚 随帧再平移+52870→122236209(推算值,上限位未实机复核).
-keyboard_upper_position_counts: 122236209
-keyboard_down_slow_counts: 3020179
-keyboard_up_slow_counts: 119350179
+keyboard_upper_position_counts: 122176480
+keyboard_down_slow_counts: 2960450
+keyboard_up_slow_counts: 119290450
 # 正常终点暂向行程内部缩5mm,硬限位作为后备;此余量仍须实机验收.
 keyboard_stop_margin_mm: 5.0
 keyboard_reference_tolerance_mm: 1.0

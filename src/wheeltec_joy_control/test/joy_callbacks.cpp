@@ -9,7 +9,9 @@
 #define ROS_WARN(...) ((void)0)
 #define ROS_INFO(...) ((void)0)
 namespace geometry_msgs { struct Twist { struct Vec { double x=0,y=0,z=0; } linear,angular; }; }
-namespace std_msgs { struct Int8 { int data; }; }
+namespace std_msgs { struct Int8 { int data; }; struct String {std::string data;}; }
+static std::string rejected, result;
+static std::vector<bool> enable_values;
 namespace std_srvs {
 struct Trigger { struct { bool success=true; std::string message; } response; };
 struct SetBool : Trigger { struct { bool data; } request; };
@@ -45,13 +47,21 @@ static double speed=0, angz=0, liny=0;
 namespace ros {
 struct Subscriber {};
 struct Publisher {
+  void publish(std_msgs::String v){result=v.data;}
   void publish(std_msgs::Time v){keyboard_permit=v.data.toSec();}
   void publish(geometry_msgs::Twist v){speed=v.linear.x; angz=v.angular.z; liny=v.linear.y;}
   void publish(std_msgs::Int8 v){direction=v.data; if(!v.data) ++neutrals;}
 };
 struct ServiceClient {
   std::string name;
-  template<class T> bool call(T&){calls.push_back(name); return true;}
+  bool call(std_srvs::Trigger& srv){
+    calls.push_back(name); srv.response.success=name!=rejected;
+    srv.response.message=srv.response.success?"ok":"denied"; return true;
+  }
+  bool call(std_srvs::SetBool& srv){
+    enable_values.push_back(srv.request.data);
+    return call(static_cast<std_srvs::Trigger&>(srv));
+  }
 };
 struct Timer {};
 struct TimerEvent {};
@@ -154,30 +164,103 @@ int main(int argc,char** argv) {
     msg.buttons[3]=1; frame();
     return calls!=std::vector<std::string>(1,CONFIRM);
   }
+  auto settle=[&](){for(int i=0;i<12;++i){clock_s+=.05; frame();}};
   const std::string HOME="/lift/home_to_lower_limit";
-  if(name=="lb_lb_home"){
-    // RB武装 → LB(停止+失能) → 再LB(受监督收回到下限位)
-    msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();
-    msg.buttons[4]=1; frame(); msg.buttons[4]=0; frame();
-    msg.buttons[4]=1; frame(); msg.buttons[4]=0; frame();
-    std::vector<std::string> want={CONFIRM,ENABLE,STOP,ENABLE,STOP,HOME};
-    return calls!=want;
+  auto press=[&](int key){msg.buttons[key]=1; frame(); msg.buttons[key]=0; frame();};
+  if(name=="confirm_rejected"){
+    rejected=CONFIRM; press(5); msg.axes[5]=-1; frame();
+    return calls!=std::vector<std::string>{CONFIRM} || direction || result.find("denied")==std::string::npos;
+  }
+  if(name=="lb_result"){
+    press(5); rejected=ENABLE; press(4);
+    if(enable_values!=std::vector<bool>{true,false} || result.find("denied")==std::string::npos ||
+       result.find("unconfirmed")==std::string::npos) return 1;
+    msg.axes[5]=-1; frame(); if(direction) return 2;
+    msg.axes[5]=0; frame(); rejected.clear(); press(4); press(5);
+    msg.axes[5]=-1; frame();
+    return direction!=1;
+  }
+  if(name=="lb_link"){
+    press(5); press(4);
+    for(int i=0;i<15;++i){clock_s+=.05; frame();}
+    if(result.find("lift_disable accepted")==std::string::npos || keyboard_permit>0) return 1;
+    clock_s+=.6; tick();
+    if(result!="joy_stream timeout armed" || keyboard_permit<=0) return 2;
+    msg.axes[5]=-1; frame();
+    if(result!="joy_stream online armed" || direction || keyboard_permit>0) return 3;
+    clock_s+=.25; msg.axes[5]=0; frame(); msg.axes[5]=-1; frame();
+    if(direction) return 4;
+    msg.axes[5]=0; frame(); press(5); msg.axes[5]=-1; frame();
+    return direction!=1;
+  }
+  if(name=="rb_retry"){
+    press(5); rejected=CONFIRM; press(5);
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    return speed!=0 || direction!=0;
+  }
+  if(name=="lb_home" || name=="home_held" || name=="home_armed" ||
+     name=="home_interrupt" || name=="home_interrupt_rejected" || name=="home_interrupt_held" || name=="home_lost" ||
+     name=="lb_held" || name=="lb_disable_rejected" || name=="home_no_zero"){
+    if(name=="home_armed"){
+      press(4); settle(); press(4);
+      return std::count(calls.begin(),calls.end(),HOME)!=1;
+    }
+    press(5);
+    if(name=="lb_disable_rejected") rejected=ENABLE;
+    press(4);
+    if(name=="lb_held"){
+      settle(); msg.buttons[4]=1; frame(); frame(); frame();
+      return std::count(calls.begin(),calls.end(),HOME)!=1;
+    }
+    settle();
+    if(name=="home_held") msg.axes[1]=1;
+    press(4);
+    const int homes=std::count(calls.begin(),calls.end(),HOME);
+    if(name=="home_held" || name=="lb_disable_rejected") return homes!=0;
+    if(homes!=1) return 1;
+    if(name=="home_lost"){
+      clock_s+=.6; tick(); tick();
+      return std::count(calls.begin(),calls.end(),"/lift/stop")!=1 || direction || speed;
+    }
+    if(name=="home_no_zero"){
+      const int n=neutrals;
+      for(int i=0;i<20;++i){clock_s+=.05; frame();}
+      return neutrals!=n;
+    }
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    if(speed || direction) return 2;
+    if(name=="home_interrupt_held"){
+      calls.clear(); press(5);
+      if(calls!=std::vector<std::string>{"/lift/interrupt_home"} || speed || direction) return 5;
+      msg.axes[1]=msg.axes[5]=0; frame(); press(5);
+      msg.axes[1]=1; msg.axes[5]=-1; frame();
+      return speed<=0 || direction!=1;
+    }
+    msg.axes[1]=msg.axes[5]=0; frame();
+    if(name=="home_interrupt" || name=="home_interrupt_rejected"){
+      if(name=="home_interrupt_rejected") rejected="/lift/interrupt_home";
+      calls.clear(); press(5);
+      if(calls.empty() || calls[0]!="/lift/interrupt_home") return 3;
+      if(name=="home_interrupt_rejected"){
+        msg.axes[1]=1; msg.axes[5]=-1; frame();
+        return calls.size()!=1 || speed || direction;
+      }
+      if(calls!=std::vector<std::string>{"/lift/interrupt_home",CONFIRM,ENABLE}) return 4;
+      msg.axes[1]=1; msg.axes[5]=-1; frame();
+      return speed<=0 || direction!=1;
+    }
+    return 0;
   }
   // RB武装(确认+使能), 此后推杆/扳机生效
   msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();
   msg.axes[1]=1; msg.axes[5]=-1; frame();
   if(speed<=0 || direction!=1) return 3;
-  if(name=="a_mode"){
-    msg.axes[1]=0; msg.axes[5]=0; frame();      // 回中
-    msg.buttons[1]=1; frame(); msg.buttons[1]=0; frame();  // B -> 麦轮
-    msg.axes[0]=1; frame();                      // 转向杆: 麦轮模式走linear.y
+  if(name=="single_a_mode"){
+    msg.axes[1]=msg.axes[5]=0; frame();
+    press(1); msg.axes[0]=1; frame();
     if(liny==0 || angz!=0) return 1;
-    msg.buttons[0]=1; frame(); msg.buttons[0]=0; frame();  // A 单击=普通(立即,下一帧刷新布局)
-    frame();
-    if(angz==0 || liny!=0) return 2;
-    if(std::count(calls.begin(),calls.end(),HOME)) return 3;  // A不触发收回
-    msg.axes[0]=0; frame();
-    return 0;
+    press(0); frame();
+    return angz==0 || liny!=0 || std::count(calls.begin(),calls.end(),HOME);
   }
   if(name=="continuous"){
     // 推住+新帧 = 持续输出(已取消0.5s截止)
@@ -218,7 +301,7 @@ int main(int argc,char** argv) {
     msg.axes[5]=-1; frame();                   // 失能后扳机无效(且扳机未松,保持释放要求)
     if(direction!=0) return 3;
     msg.axes[1]=1; frame();                    // 失能后推杆无效
-    if(speed!=0) return 4;
+    if(speed<=0) return 4;
     msg.axes[1]=0; msg.axes[5]=0; frame();     // 全松,解除释放要求
     msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();  // RB重新武装
     msg.axes[1]=1; msg.axes[5]=-1; frame();

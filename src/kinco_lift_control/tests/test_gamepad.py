@@ -18,12 +18,15 @@ class GamepadTests(unittest.TestCase):
         self.assertEqual([n.get('type') for n in standby.iter('node')], ['combined_keyboard.py'])
         self.assertFalse(list(standby.iter('include')))
 
-    def test_driver_and_preflight_use_same_gamepad(self):
+    def test_gamepad_is_optional_for_robot_preflight(self):
         src = Path(__file__).resolve().parents[2]
         launch = ET.parse(src / 'wheeltec_joy_control/launch/joy_data.launch')
         params = {p.get('name'): p.get('value') for p in launch.findall('.//param')}
         check = (src / 'all_control_command/scripts/robot_preflight.sh').read_text(encoding='utf8')
-        self.assertIn(params['dev'], check)
+        self.assertEqual(params['dev'], '/dev/input/wheeltec_gamepad')
+        self.assertNotIn(params['dev'], check)
+        for required in ('ip link show can0', '/dev/wheeltec_controller', 'devel/setup.bash', 'rosmaster|roslaunch'):
+            self.assertIn(required, check)
         self.assertNotIn('/dev/input/js*', check)
         self.assertEqual(params.get('default_trig_val'), 'true')
 
@@ -43,7 +46,8 @@ class GamepadTests(unittest.TestCase):
             self.skipTest('Needs g++ and wheeltec_joy.')
         with tempfile.TemporaryDirectory() as tmp:
             for header in ('ros/ros.h', 'geometry_msgs/Twist.h', 'sensor_msgs/Joy.h',
-                           'std_msgs/Int8.h', 'std_msgs/Time.h', 'std_srvs/SetBool.h', 'std_srvs/Trigger.h'):
+                           'std_msgs/Int8.h', 'std_msgs/Time.h', 'std_msgs/String.h',
+                           'std_srvs/SetBool.h', 'std_srvs/Trigger.h'):
                 path = Path(tmp) / header
                 path.parent.mkdir(exist_ok=True)
                 path.touch()
@@ -57,7 +61,11 @@ class GamepadTests(unittest.TestCase):
             for case in ('ownership', 'edge', 'short', 'nan', 'late', 'reconnect', 'startup',
                          'disable', 'neutral', 'enable_neutral', 'held_enable', 'release',
                          'conflicting', 'disconnect', 'continuous', 'base_disarmed',
-                         'both_triggers', 'y_confirm_only', 'a_mode', 'lb_lb_home'):
+                         'both_triggers', 'y_confirm_only', 'single_a_mode',
+                         'confirm_rejected', 'lb_result', 'lb_link', 'rb_retry',
+                         'lb_home', 'home_held', 'home_armed', 'home_interrupt',
+                         'home_interrupt_rejected', 'home_interrupt_held', 'home_lost', 'lb_held',
+                         'lb_disable_rejected', 'home_no_zero'):
                 with self.subTest(case=case):
                     result = run_compiler_process([exe, case], env=env)
                     self.assertEqual(result.returncode, 0)

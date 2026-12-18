@@ -11,21 +11,19 @@
       左摇杆 = 底盘移动(须先按RB武装), 右摇杆 = 速度0~2倍调速
       A/B = 普通转向/麦轮平移
       RT/LT扳机 = 升降 升/降(扣过半程生效, 按住连续动松手停, 同扣冲突不动)
-      RB = 一键确认坐标+使能(底盘武装+升降确认/重锚/使能)
-      LB = 停止+失能/收回: 任何情况先发停止; 武装态=停止+失能,
-           已失能态再按=收回到下限位, 收回中=中止收回
+      RB = 使能底盘和升降。首次LB失能升降，释放后再次LB回下限位，RB打断回位
       Y = 单独确认坐标(备), X与十字键不映射; 断流0.5s自动急停并需回中
 
     注意:
     1. 本launch不启动图形窗口。需要候补键盘时，同一 master 只加
        keyboard_standby.launch，不要另开 start_all.launch。
-    2. 手柄接收器需先插好, 设备为 /dev/input/wheeltec_gamepad。
+    2. 手柄接收器可选, 设备为 /dev/input/wheeltec_gamepad。
        joy_node打不开设备会每秒重试, 插上后自动恢复, 不用重启launch。
     3. 运行前确保 can0 已UP (同 start_all, 见该文件注释)。
     4. 底盘互锁: 需 /lift/base_motion_permit 正常, 底盘才响应手柄
        (设计如此); 验证 rostopic hz /lift/status 有持续数据。
     5. 升降安全门禁由 lift_node 后端强制裁决; 手柄按下无反应时
-       先看 roslaunch 日志中 confirm/enable 服务的返回信息。
+       先看 /manual/joy_result 的服务返回和 /lift/status 的实际反馈。
     ============================================================ -->
 
   <!-- 1. 底盘: 串口节点 + twist_mux + TF/URDF + robot_pose_ekf -->

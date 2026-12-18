@@ -10,6 +10,8 @@ import json
 import math
 import threading
 import time
+import uuid
+from types import SimpleNamespace
 
 import rospy
 from geometry_msgs.msg import Twist
@@ -33,6 +35,7 @@ class LiftNode:
     def __init__(self):
         params = rospy.get_param('~', {})
         self.simulate = bool(params.get('simulate', False))
+        self.session_id = uuid.uuid4().hex
         self.cfg = LiftConfig(params)
         # update_speed_zones热更新成功后写回此yaml;缺省不持久化只告警.
         self.config_path = params.get('config_path')
@@ -96,6 +99,7 @@ class LiftNode:
             rospy.Service('~reference_from_frame', Trigger, self.reference_from_frame),
             rospy.Service('~recover_to_lower_limit', Trigger, self.recover_to_lower_limit),
             rospy.Service('~home_to_lower_limit', Trigger, self.home_to_lower_limit),
+            rospy.Service('~interrupt_home', Trigger, self.interrupt_home),
             rospy.Service('~escape_upper_limit', Trigger, self.escape_upper_limit),
             rospy.Service('~move', MoveLift, self.move),
             rospy.Service('~jog', JogLift, self.jog),
@@ -211,8 +215,36 @@ class LiftNode:
         return TriggerResponse(*self._run(self.axis.reset))
 
     def enable_keyboard(self, req):
-        return SetBoolResponse(*self._run(
-            (lambda: self.axis.enable(keyboard=True)) if req.data else self.axis.disable))
+        if req.data:
+            return SetBoolResponse(*self._run(lambda: self.axis.enable(keyboard=True)))
+        # LB 的 halt 应答只表示已请求停车。仅对已经零速的手动指令等减速完成。
+        # 间隔期间不持锁，不排队后台失能，任何新动作都使旧请求失效。
+        axis = self.axis
+        deadline = time.monotonic() + 0.35
+        generation = None
+
+        def check_stop():
+            nonlocal generation
+            manual_stop = (axis.armed and axis.control_mode == 3 and not axis.command_rpm
+                           and not axis.key_direction and not axis.recovering
+                           and not axis.upper_escape_phase and not axis.stopping and not axis.latched)
+            if generation is not None and (not manual_stop or generation != axis.manual_generation):
+                raise LiftReject('Lift command changed while stopping; disable cancelled.')
+            if manual_stop:
+                generation = axis.manual_generation
+                axis.poll()
+                if time.monotonic() >= deadline:
+                    raise LiftReject('Standstill not confirmed in time; check /lift/status before retrying LB.')
+                if axis.busy:
+                    return
+            axis.disable()  # 再读反馈并执行原有停稳检查。
+
+        while True:
+            with self.action_lock:
+                ok, message = self._run(check_stop)
+                if not ok or generation is None or not axis.armed:
+                    return SetBoolResponse(ok, message)
+            time.sleep(0.025)
 
     def confirm_keyboard(self, req):
         return TriggerResponse(*self._run(self.axis.confirm_keyboard_coordinates))
@@ -302,6 +334,13 @@ class LiftNode:
             rospy.get_param('~home_cruise_rpm', 100),
             rospy.get_param('~home_approach_rpm', 100))))
 
+    def interrupt_home(self, req):
+        ok, message = self._run(self.axis.interrupt_home)
+        if not ok:
+            return TriggerResponse(ok, message)
+        result = self.enable_keyboard(SimpleNamespace(data=False))
+        return TriggerResponse(result.success, result.message)
+
     def escape_upper_limit(self, req):
         """Trigger:受监督下行释放上限位;完成后保持使能,不自动建参考."""
         return TriggerResponse(*self._run(self.axis.escape_upper_limit))
@@ -330,8 +369,9 @@ class LiftNode:
         status = self.axis.status()
         actual_limit = (self.cfg.velocity_raw(self.cfg.moving_max_rpm) if self.cfg.counts > 0 else None)
         base_permitted = self.base_permission(status)
-        status.update(simulate=self.simulate, motion_allowed=self.cfg.motion_enabled,
+        status.update(session_id=self.session_id, simulate=self.simulate, motion_allowed=self.cfg.motion_enabled,
                       parking_interlock=(self.parking.health_reason() if self.allow_moving else self.parking.reason()),
+                      home_interlock=self.parking.reason(),
                       base_speed_limit_rpm=self.current_speed_cap(),
                       base_motion_requested=self.base_motion_requested,
                       base_auto_hold=self.base_auto_hold,

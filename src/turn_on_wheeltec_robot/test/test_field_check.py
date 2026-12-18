@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -7,6 +8,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
 class StopReport(unittest.TestCase):
+    def test_lift_restart_and_lb_diagnostics(self):
+        from field_check import summarize
+        def status(session, counts):
+            return NS(data=json.dumps(dict(connected=True, session_id=session, position_counts=counts)))
+        report = summarize([('/lift/status', status('a', 196523), 1.),
+                            ('/lift/status', status('a', 196524), 1.1),
+                            ('/manual/joy_result', NS(data='lift_disable accepted'), 1.5),
+                            ('/lift/status', NS(data='invalid'), 2.),
+                            ('/lift/status', status('b', 1467307), 3.)], None)
+        self.assertEqual(report['joy_results'], [(.5, 'lift_disable accepted')])
+        self.assertEqual(len(report['lift_sessions']), 2)
+        self.assertEqual(report['lift_sessions'][1]['delta_counts'], 1270783)
+
     def test_tail_loss_and_commands_after_zero(self):
         from field_check import summarize
         def command(x):

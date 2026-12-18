@@ -3,6 +3,7 @@
 #include <sensor_msgs/Joy.h>
 #include <std_msgs/Int8.h>
 #include <std_msgs/Time.h>
+#include <std_msgs/String.h>
 #include <std_srvs/SetBool.h>
 #include <std_srvs/Trigger.h>
 #include <algorithm>
@@ -16,25 +17,24 @@
 // 键位映射(全部可在 launch 中改参数):
 //   左摇杆  axes[1]=前后, axes[0]=转向            (底盘, 须先按RB武装)
 //   右摇杆  axes[4]=线速度倍率, axes[3]=角速度倍率 (0~2倍)
-//   A buttons[0]=普通转向模式, B buttons[1]=麦轮平移模式
+//   A buttons[0]=普通转向模式，B buttons[1]=麦轮平移模式
 //   RT axes[5]=升降柱升, LT axes[2]=升降柱降 (扳机静息+1.0, 扣过半程生效,
 //     按住连续动, 松手停; 两扳机同扣=冲突不动)
-//   RB buttons[5]=一键确认坐标+使能: 底盘武装 + 升降(确认→失败自动重锚再确认→使能)
-//   LB buttons[4]=停止+失能/收回: 任何情况先发停止。武装态按下=停止+取消使能+解除武装;
-//     已失能态再按=受监督收回到下限位(服务端门禁: 失能+空闲+已确认帧);
-//     收回中再按=停止(中止收回)。再动须按RB
+//   RB buttons[5]=一键确认坐标+使能: 坐标确认和升降使能均成功后武装，禁止自动重锚
+//   LB buttons[4]=首次失能升降并保留底盘武装，释放后再次按下请求回下限位。
+//   回位期间锁定底盘，RB中断回位并在停稳后重新使能。
 //   Y  buttons[3]=单独确认坐标(RB已含, 备)
 //   X 与十字键不映射。
 //
 // 发布/服务接口与 combined_keyboard.py 完全一致:
 //   底盘 -> /cmd_vel_teleop (Twist, 经twist_mux仲裁)
-//   升降 -> /lift/keyboard_command (Int8 心跳) + 5个服务
+//   升降 -> /lift/keyboard_command (Int8 心跳) + 6个服务
 //   升降安全门禁(使能/确认/模式/锁存)由 lift_node 后端强制裁决,
 //   本节点不复制判断, 只发命令; 被拒原因看 lift_node 日志.
 //
 // 心跳方式: 20Hz 定时器重发当前状态。
 //   /joy 断流超过 joy_timeout(默认0.5s) 自动归零并要求回中(断流急停层)。
-//   底盘: 武装后推杆持续发, 松手/失能补零后沉默。
+//   底盘: 武装后推杆持续发，回位期间锁定，首次LB不解除底盘武装。
 //   升降: 扳机按住持续发方向, 松手/停止/失能后短时重发回中, 空闲静默。
 class WheeltecJoy
 {
@@ -59,7 +59,7 @@ public:
     pnh.param<double>("lift_dir_sign", lift_dir_sign_, 1.0);  // 方向反了取 -1
     pnh.param<int>("btn_lift_confirm", btn_lift_confirm_, 3);  // Y
     pnh.param<int>("btn_lift_enable", btn_lift_enable_, 5);    // RB 确认+使能
-    pnh.param<int>("btn_lift_disable", btn_lift_disable_, 4);  // LB 停止+失能/收回
+    pnh.param<int>("btn_lift_disable", btn_lift_disable_, 4);  // LB 停止+失能
     // /joy 新鲜度: 超过该时长没收到帧视为手柄掉线。
     // 要求 joy_node 的 autorepeat_rate(见joy_data.launch)明显快于该值。
     pnh.param<double>("joy_timeout", joy_timeout_, 0.5);
@@ -88,9 +88,11 @@ public:
     lift_pub_ = nh_.advertise<std_msgs::Int8>(lift_ns_ + "/keyboard_command", 1);
     confirm_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/confirm_keyboard_coordinates");
     enable_cli_  = nh_.serviceClient<std_srvs::SetBool>(lift_ns_ + "/enable_keyboard");
-    resume_cli_  = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/reference_from_frame");
+    result_pub_ = nh_.advertise<std_msgs::String>("/manual/joy_result", 10);
     halt_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/keyboard_stop");
     home_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/home_to_lower_limit");
+    interrupt_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/interrupt_home");
+    stop_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/stop");
     keyboard_permit_ = nh_.advertise<std_msgs::Time>("/manual/keyboard_permit", 1);
     last_frame_ = ros::SteadyTime::now().toSec();
     joy_sub_ = nh_.subscribe<sensor_msgs::Joy>("joy", 1, &WheeltecJoy::joyCallback, this);
@@ -111,8 +113,25 @@ private:
   {
     base_active_ = false;
     lift_dir_ = 0;
+    lb_ready_ = false;
     need_neutral_ = true;
     publishCommands();
+    if (home_requested_)
+    {
+      armed_ = lift_armed_ = false;
+      home_requested_ = false;
+      callTrigger(stop_cli_, "stop_home_on_signal_loss");
+    }
+  }
+
+  void linkState(const std::string& state)
+  {
+    if (link_state_ == state) return;
+    link_state_ = state;
+    std_msgs::String result;
+    result.data = "joy_stream " + state + (armed_ ? " armed" : " disarmed");
+    result_pub_.publish(result);
+    ROS_INFO("%s", result.data.c_str());
   }
 
   void joyCallback(const sensor_msgs::Joy::ConstPtr& joy)
@@ -136,10 +155,16 @@ private:
                      [](int b){return b == 0 || b == 1;}))
     {
       invalidate();
+      linkState(joy->header.stamp.isZero() ? "device_lost" : "invalid_frame");
       ROS_WARN_THROTTLE(2.0, "invalid or stale joy frame; return controls to neutral");
       return;
     }
-    if (now - last_joy_time_ > joy_timeout_) invalidate();
+    if (now - last_joy_time_ > joy_timeout_)
+    {
+      invalidate();
+      if (link_state_ == "online") linkState("timeout");
+    }
+    linkState("online");
     last_joy_time_ = now - age;
     if (prev_buttons_.size() != joy->buttons.size())
     {
@@ -172,8 +197,8 @@ private:
       base_cmd_.linear.y = 0.0;
       base_cmd_.angular.z = dir * ang_z * acce_z;
     }
-    // 未武装(启动默认/LB失能后)底盘不出指令
-    base_active_ = armed_ && ((std::fabs(base_cmd_.linear.x) > 1e-6) ||
+    // 底盘未武装或正在回位时不出指令
+    base_active_ = armed_ && !home_requested_ && ((std::fabs(base_cmd_.linear.x) > 1e-6) ||
                               (std::fabs(base_cmd_.linear.y) > 1e-6) ||
                               (std::fabs(base_cmd_.angular.z) > 1e-6));
 
@@ -181,23 +206,45 @@ private:
     const bool rt = joy->axes[axis_lift_up_] < lift_trigger_below_;
     const bool lt = joy->axes[axis_lift_down_] < lift_trigger_below_;
     const int trig_dir = (rt == lt) ? 0 : (rt ? 1 : -1);
-    lift_dir_ = armed_ ? trig_dir * (int)lift_dir_sign_ : 0;
+    lift_dir_ = lift_armed_ && !home_requested_ ? trig_dir * (int)lift_dir_sign_ : 0;
 
-    // LB 先发零，再停止+失能。按住期间屏蔽使能、确认、模式切换和升降方向。
     const bool disable = joy->buttons[btn_lift_disable_];
+    const bool enable = joy->buttons[btn_lift_enable_];
+    const bool off_center = lin_key != 0 || ang_key != 0 || rt || lt;
     if (disable || lift_needs_release_)
     {
-      lift_needs_release_ = disable || trig_dir != 0;
+      lift_needs_release_ = disable || rt || lt;
       lift_dir_ = 0;
     }
-    if (disable) base_active_ = false;  // 失能键当帧即停底盘
+    // RB 总可中断回位。中断时先零速，回中后才允许重新使能。
+    if (enable && !prev_buttons_[btn_lift_enable_] && home_requested_)
+    {
+      base_active_ = false;
+      lift_dir_ = 0;
+      publishCommands();
+      armed_ = lift_armed_ = false;
+      lb_ready_ = false;
+      if (callTrigger(interrupt_cli_, "interrupt_home"))
+      {
+        home_requested_ = false;
+        if (!disable && !off_center && !joy->buttons[btn_lift_confirm_] &&
+            !joy->buttons[btn_mode_normal_] && !joy->buttons[btn_mode_mecanum_])
+          callConfirmEnable();
+        else
+          report("manual", false, "Home stopped; release controls and press RB again");
+      }
+      need_neutral_ = true;
+      prev_buttons_ = joy->buttons;
+      return;
+    }
+    if (disable) base_active_ = false;  // 按下LB当帧停车，但首次LB不解除底盘武装。
     if (need_neutral_ || disable || lift_needs_release_)
     {
+      const bool was_neutral = !need_neutral_ && now >= handover_until_;
       if (need_neutral_)
       {
-        need_neutral_ = now < handover_until_ || lin_key != 0 || ang_key != 0 || trig_dir != 0 ||
-            lift_needs_release_ || std::any_of(joy->buttons.begin(), joy->buttons.end(),
-                                               [](int b){return b != 0;});
+        need_neutral_ = now < handover_until_ || off_center || lift_needs_release_ ||
+            std::any_of(joy->buttons.begin(), joy->buttons.end(), [](int b){return b != 0;});
         base_active_ = false;
         lift_dir_ = 0;
       }
@@ -205,26 +252,46 @@ private:
       prev_buttons_ = joy->buttons;
       if (disable_edge)
       {
-        publishCommands();  // 立即零速(底盘+升降)
-        callTrigger(halt_cli_, "keyboard_stop");  // 任何情况先请求停(收回中=中止收回)
-        if (armed_)
+        publishCommands();
+        if (lb_ready_ && !home_requested_)
         {
-          callDisable();
-          armed_ = false;
-          neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
-          ROS_INFO("LB: stop + disable all; press RB to re-arm, LB again to home");
+          if (!was_neutral || off_center || enable ||
+              joy->buttons[btn_lift_confirm_] || joy->buttons[btn_mode_normal_] ||
+              joy->buttons[btn_mode_mecanum_])
+            report("home", false, "Release sticks, triggers and other buttons before second LB");
+          else if (now < neutral_until_)
+            report("home", false, "Stop still settling; wait and press LB again");
+          else
+          {
+            // 收回不再补发零方向，避免取消刚启动的受监督任务。
+            neutral_until_ = 0;
+            lift_was_active_ = false;
+            home_requested_ = callTrigger(home_cli_, "home_to_lower_limit");
+            if (home_requested_) lb_ready_ = false;
+          }
         }
-        else
+        else if (!home_requested_)
         {
-          // 已失能态再按LB: 受监督收回到下限位(服务端门禁: 失能+空闲+已确认帧)
-          callTrigger(home_cli_, "home_to_lower_limit");
+          lift_armed_ = false;
+          const bool halted = callTrigger(halt_cli_, "keyboard_stop");
+          const bool disabled = setEnabled(false);
+          lb_ready_ = halted && disabled;
+          neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
         }
       }
       return;
     }
+    if (home_requested_)
+    {
+      base_active_ = false;
+      lift_dir_ = 0;
+      prev_buttons_ = joy->buttons;
+      return;
+    }
     // 扳机未松开时不同时确认或使能。
     const int services = joy->buttons[btn_lift_enable_] + joy->buttons[btn_lift_confirm_];
-    if (services > 1 || (services && trig_dir))
+    if (services > 1 || (services && (off_center || joy->buttons[btn_mode_normal_] ||
+                                     joy->buttons[btn_mode_mecanum_])))
     {
       lift_needs_release_ = true;
       lift_dir_ = 0;
@@ -248,7 +315,7 @@ private:
         ROS_INFO("mode: mecanum strafe");
       }
       else if ((int)i == btn_lift_confirm_)
-        callTriggerOk(confirm_cli_, "confirm_keyboard_coordinates");
+        callTrigger(confirm_cli_, "confirm_keyboard_coordinates");
       else if ((int)i == btn_lift_enable_)
         callConfirmEnable();
     }
@@ -266,6 +333,7 @@ private:
       if (base_active_ || lift_dir_ != 0)
         ROS_WARN_THROTTLE(1.0, "joy stale > %.1fs, force stop (gamepad disconnected?)", joy_timeout_);
       invalidate();
+      if (now - last_frame_ > joy_timeout_) linkState("timeout");
       return;
     }
     publishCommands();
@@ -290,78 +358,60 @@ private:
     lift_was_active_ = (lift_dir_ != 0);
   }
 
-  void callTrigger(ros::ServiceClient& cli, const char* name)
+  bool report(const std::string& action, bool ok, const std::string& detail)
   {
-    std_srvs::Trigger srv;
-    if (cli.call(srv))
-      ROS_INFO("%s: %s", name, srv.response.message.c_str());
-    else
-      ROS_WARN("%s: call failed (lift_node not running?)", name);
+    std_msgs::String result;
+    result.data = action + (ok ? " accepted: " : " rejected: ") + detail;
+    result_pub_.publish(result);
+    if (ok) ROS_INFO("%s", result.data.c_str());
+    else ROS_WARN("%s", result.data.c_str());
+    return ok;
   }
 
-  // 成功或报"already confirmed"都视为坐标已确认。
-  bool callTriggerOk(ros::ServiceClient& cli, const char* name)
+  bool callTrigger(ros::ServiceClient& cli, const char* name)
   {
     std_srvs::Trigger srv;
-    if (!cli.call(srv))
-    {
-      ROS_WARN("%s: call failed (lift_node not running?)", name);
-      return false;
-    }
-    ROS_INFO("%s: %s", name, srv.response.message.c_str());
-    return srv.response.success ||
-           srv.response.message.find("already confirmed") != std::string::npos;
+    if (!cli.call(srv)) return report(name, false, "service unavailable");
+    return report(name, srv.response.success, srv.response.message);
   }
 
-  // RB 一键: 底盘武装 + 升降确认→(失败则重锚再确认)→使能。
-  // 后端对每个服务独立裁决, 确认链失败只影响升降, 不影响底盘武装。
   void callConfirmEnable()
   {
-    armed_ = true;
-    ROS_INFO("base armed (RB)");
-    if (callTriggerOk(confirm_cli_, "confirm_keyboard_coordinates") ||
-        (callTriggerOk(resume_cli_, "reference_from_frame") &&
-         callTriggerOk(confirm_cli_, "confirm_keyboard_coordinates")))
-      callEnable();
-    else
-      ROS_WARN("lift confirm chain failed; lift stays disabled (base armed). See lift_node log.");
-  }
-
-  void callEnable()
-  {
-    std_srvs::SetBool srv;
-    srv.request.data = true;
-    if (enable_cli_.call(srv))
+    // 重启后没有参考时，不能通过 RB 把来源不明的当前位置当成可信坐标。
+    armed_ = lift_armed_ = false;
+    lb_ready_ = false;
+    if (!callTrigger(confirm_cli_, "confirm_keyboard_coordinates")) return;
+    armed_ = lift_armed_ = setEnabled(true);
+    if (armed_)
     {
-      ROS_INFO("enable_keyboard: %s", srv.response.message.c_str());
-      if (srv.response.success)
-      {
-        neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
-        std_msgs::Int8 neutral;
-        neutral.data = 0;
-        lift_pub_.publish(neutral);
-      }
+      neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
+      std_msgs::Int8 neutral;
+      neutral.data = 0;
+      lift_pub_.publish(neutral);
     }
-    else
-      ROS_WARN("enable_keyboard: call failed (lift_node not running?)");
   }
 
-  void callDisable()
+  bool setEnabled(bool enabled)
   {
     std_srvs::SetBool srv;
-    srv.request.data = false;
-    if (enable_cli_.call(srv))
-      ROS_INFO("enable_keyboard(false): %s", srv.response.message.c_str());
-    else
-      ROS_WARN("enable_keyboard(false): call failed (lift_node not running?)");
+    srv.request.data = enabled;
+    const char* action = enabled ? "lift_enable" : "lift_disable";
+    const bool received = enable_cli_.call(srv);
+    const bool ok = received && srv.response.success;
+    std::string detail = received ? srv.response.message : "service unavailable";
+    if (!enabled)
+      detail = (ok ? "Lift disarmed; chassis arm retained; " :
+                     "Lift commands disarmed, drive disable unconfirmed; check /lift/status; ") + detail;
+    return report(action, ok, detail);
   }
 
   ros::NodeHandle nh_;
   ros::Subscriber joy_sub_;
-  ros::Publisher base_pub_, lift_pub_, keyboard_permit_;
+  ros::Publisher base_pub_, lift_pub_, keyboard_permit_, result_pub_;
   bool granting_keyboard_ = false;
+  std::string link_state_;
   double last_frame_ = 0, handover_until_ = 0;
-  ros::ServiceClient confirm_cli_, enable_cli_, resume_cli_, halt_cli_, home_cli_;
+  ros::ServiceClient confirm_cli_, enable_cli_, halt_cli_, home_cli_, interrupt_cli_, stop_cli_;
   ros::WallTimer timer_;
 
   int axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_;
@@ -374,6 +424,7 @@ private:
   size_t need_axes_, need_buttons_;
 
   bool mec_mode_ = false;
+  bool lb_ready_ = false, home_requested_ = false, lift_armed_ = false;
   bool armed_ = false;
   bool base_active_ = false, base_was_active_ = false;
   int lift_dir_ = 0;

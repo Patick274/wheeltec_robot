@@ -1,38 +1,4 @@
 <launch>
-    <!--打开手柄控制节点(底盘+升降柱)
-        注意: 输出话题由 cmd_vel 重映射为 cmd_vel_teleop,
-        即先交给 twist_mux 仲裁(高优先级), 再由 mux 统一发给底盘.
-        twist_mux 节点在底盘启动文件 base_serial.launch 中启动 -->
-    <node pkg="wheeltec_joy" type="joycontrol" name="joy_control" output="screen">
-       <!--底盘: 左摇杆移动, 右摇杆0~2倍调速-->
-       <param name="axis_linear"        type="int"      value="1" />
-       <param name="axis_angular"       type="int"      value="0"/>
-       <param name="axis_scale_linear"  type="int"      value="4" />
-       <param name="axis_scale_angular" type="int"      value="3"/>
-       <param name="vlinear"            type="double"   value="0.3" />
-       <param name="vangular"           type="double"   value="1"/>
-       <!--A=普通转向, B=麦轮平移-->
-       <param name="btn_mode_normal"    type="int"      value="0"/>
-       <param name="btn_mode_mecanum"   type="int"      value="1"/>
-       <!--升降: RT=升/LT=降(扳机扣过半程生效, 按住连续动松手停; 两扳机同扣=冲突不动),
-           方向反了把 lift_dir_sign 改 -1-->
-       <param name="lift_namespace"     type="string"   value="/lift"/>
-       <param name="axis_lift_up"       type="int"      value="5"/>
-       <param name="axis_lift_down"     type="int"      value="2"/>
-       <param name="lift_trigger_below" type="double"   value="0.0"/>
-       <param name="lift_dir_sign"      type="double"   value="1.0"/>
-       <!--RB=一键确认坐标+使能(底盘武装+升降确认/重锚/使能), LB=停止+失能/收回
-           (任何情况先发停止; 武装态=停止+失能, 已失能态再按=受监督收回到下限位, 收回中=中止),
-           Y=单独确认坐标(备), X与十字键不映射-->
-       <param name="btn_lift_confirm"   type="int"      value="3"/>
-       <param name="btn_lift_enable"    type="int"      value="5"/>
-       <param name="btn_lift_disable"   type="int"      value="4"/>
-       <!--/joy超过该时长未更新视为手柄掉线, 底盘+升降一起归零-->
-       <param name="joy_timeout"        type="double"   value="0.5"/>
-       <remap from="cmd_vel" to="cmd_vel_teleop"/>
-    </node>
-    <!--获取手柄数据节点
-        包名以 package.xml 中的 <name>wheeltec_joy</name> 为准,
-        与文件夹名 wheeltec_joy_control 不同, 这里必须写 wheeltec_joy -->
-   <include file="$(find wheeltec_joy)/launch/joy_data.launch" />
+  <!-- 保留旧入口，键位和超时统一由 wheeltec_joy 管理。 -->
+  <include file="$(find wheeltec_joy)/launch/joy_control.launch"/>
 </launch>

@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import time
 
-TOPICS = ('/joy', '/manual/keyboard_permit', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
+TOPICS = ('/joy', '/manual/keyboard_permit', '/manual/joy_result', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
           '/cmd_vel_planned', '/cmd_vel_nav', '/cmd_vel_nav_checked', '/cmd_vel',
           '/lift/status', '/lift/keyboard_command', '/lift/base_motion_permit',
           '/outdoor_guard/state', '/move_base/status', '/move_base/cancel',
@@ -41,7 +41,8 @@ def stop_window(samples, event):
 
 def summarize(records, event_offset):
     stats, last, stamps = {}, {}, {}
-    odom, commands, states = [], [], []
+    odom, commands, states, joy_results = [], [], [], []
+    lift_sessions = []
     start, end, previous, distance = None, None, None, 0.
     for topic, msg, t in records:
         if start is None:
@@ -71,6 +72,27 @@ def summarize(records, event_offset):
             odom.append((t, distance, speed))
         elif topic == '/cmd_vel':
             commands.append((t, msg.linear.x == msg.linear.y == msg.angular.z == 0))
+        elif topic == '/manual/joy_result':
+            joy_results.append((t-start, msg.data))
+        elif topic == '/lift/status':
+            try:
+                status = json.loads(msg.data)
+            except (TypeError, ValueError):
+                status = None
+            if not isinstance(status, dict) or status.get('connected') is not True:
+                continue
+            position = status.get('position_counts')
+            if type(position) is not int:
+                continue
+            session = status.get('session_id')
+            if not lift_sessions or session != lift_sessions[-1]['session_id']:
+                previous_counts = lift_sessions[-1]['last_counts'] if lift_sessions else None
+                # 两次采样间可能有真实运动，只记录差值，不将其解释成原点偏移。
+                lift_sessions.append(dict(session_id=session, first_s=t-start, first_counts=position,
+                                          startup_counts=status.get('startup_counts'),
+                                          delta_counts=position-previous_counts if previous_counts is not None else None))
+            lift_sessions[-1].update(last_s=t-start, last_counts=position,
+                                     frame_confirmed=status.get('frame_confirmed'))
         elif topic == '/outdoor_guard/state':
             states.append((t-start, msg.data))
     event = None if event_offset is None or start is None else start + event_offset
@@ -82,7 +104,8 @@ def summarize(records, event_offset):
     delay = None if event is None else next((t-event for t,zero in commands if t >= event and zero), None)
     restart = None if delay is None else next(
         (t-event for t,zero in commands if t-event >= delay and not zero), None)
-    return dict(topics=stats, guard=states, event_offset_s=event_offset,
+    return dict(topics=stats, guard=states, joy_results=joy_results, lift_sessions=lift_sessions,
+                event_offset_s=event_offset,
                 first_zero_delay_s=delay, nonzero_after_zero_delay_s=restart,
                 stop=stop, missing=[t for t in TOPICS if t not in stats],
                 note='Bag receipt times. Null means insufficient evidence. Odom is not a physical stop measurement.')

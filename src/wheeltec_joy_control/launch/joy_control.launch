@@ -21,9 +21,8 @@
        <param name="axis_lift_down"     type="int"      value="2"/>
        <param name="lift_trigger_below" type="double"   value="0.0"/>
        <param name="lift_dir_sign"      type="double"   value="1.0"/>
-       <!--RB=一键确认坐标+使能(底盘武装+升降确认/重锚/使能), LB=停止+失能/收回
-           (任何情况先发停止; 武装态=停止+失能, 已失能态再按=受监督收回到下限位, 收回中=中止),
-           Y=单独确认坐标(备), X与十字键不映射-->
+       <!--RB=使能底盘和升降；首次LB失能升降，释放后再次LB请求回下限位，RB打断回位,
+           Y=单独确认坐标(备)，A/B仅切换模式，X与十字键不映射-->
        <param name="btn_lift_confirm"   type="int"      value="3"/>
        <param name="btn_lift_enable"    type="int"      value="5"/>
        <param name="btn_lift_disable"   type="int"      value="4"/>

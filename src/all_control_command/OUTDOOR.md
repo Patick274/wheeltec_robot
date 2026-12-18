@@ -18,7 +18,7 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 
 **遥控器与键盘的交接**
 
-- 普通图形会话的 `start_all.launch` 同时加载手柄节点和候补键盘。受监督收回的 `keyboard:=false` 同时关闭这两个入口。无界面自启 `start_all_joy.launch` 仍不弹窗口，已有该整栈时如需候补键盘，只在同一 master 的图形终端加 `roslaunch all_control_command keyboard_standby.launch`。原自启自检仍要求接收器在位。
+- 普通图形会话的 `start_all.launch` 同时加载手柄节点和候补键盘。受监督收回的 `keyboard:=false` 同时关闭这两个入口。无界面自启 `start_all_joy.launch` 仍不弹窗口，已有该整栈时如需候补键盘，只在同一 master 的图形终端加 `roslaunch all_control_command keyboard_standby.launch`。自检只检查 CAN、底盘串口、构建和 ROS 进程冲突。接收器可热插拔，无手柄不自动授予服务器控制权。
 - 观察 `/joy` 与 `/manual/keyboard_permit`。手柄回中、按键全松也占用控制权，异常帧同样阻止键盘接管。许可时间戳为零时锁定键盘，非零且新鲜才允许。手柄节点定时器停止续发超过 0.15 s 后，键盘也锁定。键盘锁定时 ESC、k 都不能当手柄停止键使用，q 只退出键盘。
 - 手柄数据断流超过 0.5 s 且回中补发结束后，才发放键盘许可。被锁时的按键不排队，松开至少 0.5 s 后重新按键。手柄回来立即撤销许可，键盘原有动作发一次停止并清空。交接等待 0.2 s 后手柄须回中再操作。上述均为软件计时，不代表机械停稳。
 - 两端需同步更新。旧版键盘和直接向共享话题发送的第三方程序不遵守这套许可。只启动键盘而缺少新版 joy_control 时不会取得许可。单独键盘与合并键盘不要同时启动。该规则只处理手柄和键盘之间的归属。
@@ -30,7 +30,10 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 | HX 上位机 | `/cmd_vel_nav` → outdoor_guard → `/cmd_vel_nav_checked` → twist_mux | 与导航互斥，旧客户端若提示松手后自动恢复，以实际守卫状态为准 |
 | 输出 | twist_mux → `/cmd_vel` → 底盘 | 用 `rostopic info /cmd_vel` 核对唯一发布者。其他直接发布者会绕过仲裁 |
 
-- 手柄推杆或扣扳机即连续动作，松手即停；/joy 断流 0.5 s 自动急停并需回中（12-15 已实测关机/拔接收器后 /joy 可靠停更，断链可检测）。无线接收器若出现重发旧值的新硬件行为，不能只看 /joy 频率。LB 停止并失能全部（再动须按 RB 武装）；RB 一键确认坐标+使能底盘与升降。
+- 手柄推杆或扣扳机即连续动作，松手即停；/joy 断流 0.5 s 自动急停并需回中（12-15 已实测关机/拔接收器后 /joy 可靠停更，断链可检测）。无线接收器若出现重发旧值的新硬件行为，不能只看 /joy 频率。RB 使能底盘和升降。第一次 LB 停止并失能升降，底盘当帧停车但保留武装。释放后再次 LB 请求回下限位，回位期间锁定底盘。RB 先中断回位、确认停稳失能，再重新确认并使能。RB 不自动重锚。
+- 只读排查时对照 `/joy`、`/manual/joy_result` 和 `/lift/status`。LB 后仍有有效帧，说明 ROS 输入仍在。若出现 `lift_disable rejected`，以驱动器反馈和拒绝原因为准。若出现 `joy_stream timeout`，查接收器、joy_node 和主机日志。
+- 受监督收回须满足 `enabled=false`、`drive_enabled=false`、`busy=false`、`frame_confirmed=true`，无故障且底盘停稳。再次 LB 还要求首次失能成功、操纵件回中、停止补发结束。A/B 只切换模式。节点重启后计数异常时，暂停收回并独立核实物理位置。不要用重锚绕过检查。
+- 试验报告中的 `joy_results` 列出手柄事件，`lift_sessions` 记录各会话的起止计数。跨会话差值可能包含真实运动，不能单独证明原点漂移。
 - `/outdoor_guard/state` 启动为 `manual / startup`。导航和 HX 默认均未授权。两项 SetBool 服务为 `/outdoor_guard/arm_navigation` 和 `/outdoor_guard/arm_remote`。任一传 false 都撤销授权。仅在现场允许测试后才可申请对应模式。
 - 申请要求人工通道静默超过 0.5 s、有效融合扫描、无已知未结束目标。导航还需 0.6 s 内的目标状态，并在授权后创建新目标。10 s 内无首条获准命令即失效。导航和 HX 的试验软件上限为 0.15 m/s 和 0.25 rad/s，按比例缩放，未实测停车距离。
 - 手动底盘命令、非零升降方向、扫描无效、扫描或指令间隔超过 0.30 s 等会撤销相应授权并请求零速。导航退出还会请求取消目标，需复查 /move_base/status。信号恢复后不自动续行。人工通道不经过扫描检查。双雷达须各有新帧和有效回波，开阔地单侧全无回波也可能中断融合。

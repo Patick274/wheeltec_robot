@@ -48,6 +48,8 @@ class ParkingInterlock:
         self.command_time = None
         self.invalid_command = False
         self.invalid_odometry = False
+        self.run_motion_since = None
+        self.run_distance = self.run_angle = 0.0
 
     def _exceeds(self, vx, vy, wz, linear, angular):
         """返回True/False;NaN等非法值返回None,按不安全状态处理."""
@@ -65,6 +67,13 @@ class ParkingInterlock:
         now = time.monotonic()
         below_noise = self._exceeds(vx, vy, wz, self.noise_linear, self.noise_angular)
         with self.lock:
+            dt = 0 if self.odom_time is None else max(0, now - self.odom_time)
+            if below_noise:
+                self.run_motion_since = self.run_motion_since if self.run_motion_since is not None else now
+                self.run_distance += math.hypot(vx, vy) * dt
+                self.run_angle += abs(wz) * dt
+            else:
+                self.run_motion_since = None
             if self.odom_time is None or now - self.odom_time > self.timeout:
                 self.stationary_since = None
             self.odom_time = now
@@ -72,6 +81,8 @@ class ParkingInterlock:
             if below_noise is False:
                 if self.stationary_since is None:
                     self.stationary_since = now
+                elif now - self.stationary_since >= self.dwell:
+                    self.run_distance = self.run_angle = 0.0
             else:
                 self.stationary_since = None
 
@@ -120,4 +131,24 @@ class ParkingInterlock:
                 return 'Chassis odometry missing/stale; lift motion prohibited.'
             if self.invalid_odometry or self.invalid_command:
                 return 'Chassis odometry/command is non-finite/invalid.'
+        return ''
+
+    def home_running_reason(self, grace_s=0):
+        """收回已通过严格停车入口后，只容忍短时、低累计位移的速度尖峰。"""
+        if grace_s == 0:
+            return self.reason()
+        if not math.isfinite(grace_s) or not 0 < grace_s <= 0.15:
+            return 'Invalid home odometry spike grace.'
+        if not self.required:
+            return ''
+        now = time.monotonic()
+        with self.lock:
+            if self.odom_time is None or now - self.odom_time > self.timeout:
+                return 'Chassis odometry missing/stale during home.'
+            if self.invalid_command or self.command_moving or self.invalid_odometry:
+                return 'Chassis command/motion feedback invalid or nonzero during home.'
+            if self.run_distance > 0.005 or self.run_angle > 0.01:
+                return 'Chassis accumulated odometry motion exceeds home spike budget.'
+            if self.run_motion_since is not None and now - self.run_motion_since >= grace_s:
+                return 'Chassis measured motion persists during home.'
         return ''

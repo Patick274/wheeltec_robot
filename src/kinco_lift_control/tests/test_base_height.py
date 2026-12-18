@@ -3,12 +3,64 @@ import pathlib
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 from kinco_lift.canopen import SdoClient
 from kinco_lift.controller import LiftConfig, LiftController, LiftError
 from kinco_lift.interlock import ParkingInterlock
 from kinco_lift.simulator import SimulatedCan
+
+
+class HomeSpikeTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.0
+        clock = patch('kinco_lift.interlock.time.monotonic', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.p = ParkingInterlock()
+        self.p.odometry(0, 0, 0)
+        for _ in range(21):
+            self.now += .05
+            self.p.odometry(0, 0, 0)
+        self.assertEqual(self.p.reason(), '')
+
+    def sample(self, dt, vx=0, wz=0):
+        self.now += dt
+        self.p.odometry(vx, 0, wz)
+
+    def test_one_spike_requires_no_new_dwell_but_entry_stays_strict(self):
+        self.sample(.05, .047)
+        self.assertTrue(self.p.reason())
+        self.assertEqual(self.p.home_running_reason(.1), '')
+        self.sample(.05)
+        self.assertEqual(self.p.home_running_reason(.1), '')
+        self.assertTrue(self.p.reason())
+
+    def test_sustained_motion_stops(self):
+        self.sample(.01, .006)
+        self.sample(.11, .006)
+        self.assertTrue(self.p.home_running_reason(.1))
+
+    def test_repeated_spikes_exhaust_budget(self):
+        for _ in range(3):
+            self.sample(.05, .047)
+            self.sample(.05)
+        self.assertTrue(self.p.home_running_reason(.1))
+
+    def test_command_and_stale_and_nan_stop_without_grace(self):
+        self.p.command(.01, 0, 0)
+        self.assertTrue(self.p.home_running_reason(.1))
+        self.p.command(0, 0, 0)
+        self.sample(.01, float('nan'))
+        self.assertTrue(self.p.home_running_reason(.1))
+        self.sample(.01)
+        self.now += .51
+        self.assertTrue(self.p.home_running_reason(.1))
+
+    def test_default_remains_strict(self):
+        self.sample(.01, .006)
+        self.assertEqual(self.p.home_running_reason(), self.p.reason())
 
 
 class MovingChassisTests(unittest.TestCase):

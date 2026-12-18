@@ -6,12 +6,43 @@ import math
 from pathlib import Path
 import subprocess
 import time
+from contextlib import contextmanager
 
 TOPICS = ('/joy', '/manual/keyboard_permit', '/manual/joy_result', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
           '/cmd_vel_planned', '/cmd_vel_nav', '/cmd_vel_nav_checked', '/cmd_vel',
           '/lift/status', '/lift/keyboard_command', '/lift/base_motion_permit',
           '/outdoor_guard/state', '/move_base/status', '/move_base/cancel',
           '/tf', '/tf_static', '/usb_cam/camera_info')
+
+
+@contextmanager
+def kernel_record(folder, enabled):
+    """与ROS包同时记录主机内核事件，时间戳由journal提供，不修改USB或系统设置。"""
+    proc = None
+    try:
+        if enabled:
+            with (folder/'kernel.jsonl').open('w', encoding='utf8') as out, (
+                    folder/'kernel.stderr').open('w', encoding='utf8') as err:
+                try:
+                    proc = subprocess.Popen(['journalctl', '--kernel', '--follow', '--since', 'now',
+                                             '--output=json', '--no-pager'], stdout=out, stderr=err)
+                except OSError as exc:
+                    err.write(str(exc))
+                try:
+                    yield
+                finally:
+                    if proc is not None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+        else:
+            yield
+    finally:
+        if enabled:
+            print('Kernel log permission/errors:', folder/'kernel.stderr', flush=True)
 
 
 def stop_window(samples, event):
@@ -118,6 +149,7 @@ def main():
     rec.add_argument('--seconds', type=int, default=60)
     rec.add_argument('--dir', type=Path, default=Path.home()/'phm_trials')
     rec.add_argument('--rect', action='store_true')
+    rec.add_argument('--kernel', action='store_true', help='also collect read-only kernel journal for USB/CAN diagnosis')
     audit = sub.add_parser('audit')
     audit.add_argument('bag', type=Path)
     audit.add_argument('--event', type=float, help='seconds from first monitored record')
@@ -129,8 +161,9 @@ def main():
         folder.mkdir(parents=True, exist_ok=False)
         topics = list(TOPICS) + (['/usb_cam/image_rect'] if args.rect else [])
         print('Recording only:', folder, flush=True)
-        subprocess.run(['rosbag','record','--duration='+str(args.seconds),
-                        '-O',str(folder/'trial.bag'), *topics], check=True)
+        with kernel_record(folder, args.kernel):
+            subprocess.run(['rosbag','record','--duration='+str(args.seconds),
+                            '-O',str(folder/'trial.bag'), *topics], check=True)
     else:
         import rosbag
         if args.event is not None and not 0 <= args.event < math.inf:

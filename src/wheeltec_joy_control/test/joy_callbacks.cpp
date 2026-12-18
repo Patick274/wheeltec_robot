@@ -90,7 +90,7 @@ void spin(){}
 #undef main
 
 // 键位(新方案): RB=buttons[5]一键确认+使能+武装, LB=buttons[4]停止+失能,
-// Y=buttons[3]单独确认, RT=axes[5]升(扣下=-1), LT=axes[2]降。底盘未武装不出指令。
+// A/B/Y无动作，固定差速。RT=axes[5]升，LT=axes[2]降。
 int main(int argc,char** argv) {
   if(argc!=2) return 2;
   WheeltecJoy node;
@@ -151,8 +151,8 @@ int main(int argc,char** argv) {
     return direction!=0 || !calls.empty();
   }
   if(name=="conflicting"){
-    msg.buttons[5]=msg.buttons[3]=1; frame();
-    return !calls.empty();
+    msg.buttons[5]=msg.buttons[4]=1; frame();
+    return std::find(enable_values.begin(),enable_values.end(),true)!=enable_values.end();
   }
   if(name=="edge"){
     msg.buttons[5]=1; frame(); frame(); frame();
@@ -160,9 +160,11 @@ int main(int argc,char** argv) {
     std::vector<std::string> want={CONFIRM,ENABLE,CONFIRM,ENABLE};
     return calls!=want;
   }
-  if(name=="y_confirm_only"){
-    msg.buttons[3]=1; frame();
-    return calls!=std::vector<std::string>(1,CONFIRM);
+  if(name=="unused_buttons"){
+    msg.buttons[0]=msg.buttons[1]=msg.buttons[3]=1; frame();
+    if(!calls.empty()) return 1;
+    msg.buttons[5]=1; frame();
+    return calls!=std::vector<std::string>{CONFIRM,ENABLE};
   }
   auto settle=[&](){for(int i=0;i<12;++i){clock_s+=.05; frame();}};
   const std::string HOME="/lift/home_to_lower_limit";
@@ -200,7 +202,7 @@ int main(int argc,char** argv) {
   }
   if(name=="lb_home" || name=="home_held" || name=="home_armed" ||
      name=="home_interrupt" || name=="home_interrupt_rejected" || name=="home_interrupt_held" || name=="home_lost" ||
-     name=="lb_held" || name=="lb_disable_rejected" || name=="home_no_zero"){
+     name=="lb_held" || name=="lb_disable_rejected" || name=="lb_confirm_rejected" || name=="home_no_zero"){
     if(name=="home_armed"){
       press(4); settle(); press(4);
       return std::count(calls.begin(),calls.end(),HOME)!=1;
@@ -214,9 +216,11 @@ int main(int argc,char** argv) {
     }
     settle();
     if(name=="home_held") msg.axes[1]=1;
+    if(name=="lb_confirm_rejected") rejected=CONFIRM;
     press(4);
     const int homes=std::count(calls.begin(),calls.end(),HOME);
-    if(name=="home_held" || name=="lb_disable_rejected") return homes!=0;
+    if(name=="home_held" || name=="lb_disable_rejected" || name=="lb_confirm_rejected") return homes!=0;
+    if(std::count(calls.begin(),calls.end(),CONFIRM)<2) return 6;
     if(homes!=1) return 1;
     if(name=="home_lost"){
       clock_s+=.6; tick(); tick();
@@ -255,12 +259,14 @@ int main(int argc,char** argv) {
   msg.buttons[5]=1; frame(); msg.buttons[5]=0; frame();
   msg.axes[1]=1; msg.axes[5]=-1; frame();
   if(speed<=0 || direction!=1) return 3;
-  if(name=="single_a_mode"){
-    msg.axes[1]=msg.axes[5]=0; frame();
-    press(1); msg.axes[0]=1; frame();
-    if(liny==0 || angz!=0) return 1;
-    press(0); frame();
-    return angz==0 || liny!=0 || std::count(calls.begin(),calls.end(),HOME);
+  if(name=="fixed_diff"){
+    msg.axes[5]=0; msg.axes[0]=1; frame();
+    const size_t before=calls.size();
+    for(int key : {0,1,3}){
+      press(key);
+      if(liny!=0 || angz==0 || speed<=0) return 1;
+    }
+    return calls.size()!=before;
   }
   if(name=="continuous"){
     // 推住+新帧 = 持续输出(已取消0.5s截止)

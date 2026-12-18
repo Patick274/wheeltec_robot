@@ -27,22 +27,16 @@
 #     验证: /lift/status有持续数据仅说明状态在发布,还需核对connected/错误/限位/坐标。
 #     旧分体键盘仍可用: rosrun kinco_lift_control lift_keyboard.py
 #                    + roslaunch wheeltec_robot_rc keyboard_teleop.launch
-# quick_home.launch              ★ 受监督收回客户端(12-03替换直连CAN旧版)
-#     只读预检命令（须同步新版 launch、quick_home.py 和 lift_node.py）
-#       roslaunch all_control_command quick_home.launch check_only:=true
-#     该模式只订阅状态，至少收到两帧才判断，不建立收回或停机服务客户端。
-#     以下为实际收回流程。省略 check_only 参数将执行收回，预检不构成授权。
-#     先启动: roslaunch start_all.launch keyboard:=false
-#     保留底盘真实反馈和lift节点,不运行其他键盘/KS3/直连CAN控制客户端。
-#     现场闭环上下限位并显式开放门禁;确认编码器帧连续有效,调用
-#       rosservice call /lift/reference_from_frame "{}"
-#     如果已在下限位,改用reference_here;未知坐标不可强制重锚。
-#     再执行: roslaunch quick_home.launch
-#     节点重启后先核对真实物理位置与原点，计数有跳变时禁止重锚。RB 不自动重锚。
-#     默认全程100rpm,由lift节点的home_cruise_rpm/home_approach_rpm控制速度。
-#     继承正式节点互锁和节点保护;需要下限位、停稳且撤使能反馈才报告完成。
-#     中断/断更时尽力调用/lift/stop;停止请求仍须以实际反馈确认。
-#     完成后人工reference_here物理对零,再恢复键盘;不自动使能或续跑。
+# quick_home.launch              一键收回，无须填写参数或手动改状态
+#     已有机器人底盘和lift节点运行时，执行
+#       roslaunch all_control_command quick_home.launch
+#     自动发底盘零速、请求升降停车、等待新反馈停稳、失能、等待底盘停车条件后受监督收回。
+#     已在下限位但本会话未确认时，自动调用reference_here核验物理地标。
+#     悬空坐标丢失或计数跳变时明确报错，不自动重锚。真实故障和失联不自动复位。
+#     等到下限位、停稳且撤使能才报告完成。默认100rpm，速度由lift节点配置。
+#     常用入口不再暴露check_only和lift_namespace参数；不另起CAN控制器或重复启栈。
+# quick_home_check.launch        独立只读预检，不停车、不失能、不收回
+#       roslaunch all_control_command quick_home_check.launch
 # emergency_home.launch          ★ 应急直连CAN收回(12-02事故工具,12-10改名独立)
 #     仅适用于标定可信、底盘已停稳、无其他控制端的应急场景。没有常规 /lift 全部监督。
 #     与新版 lift_node 按本机网络命名空间、CAN接口及站号互斥，无法排除外部主站。

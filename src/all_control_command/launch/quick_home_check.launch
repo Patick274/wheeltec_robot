@@ -1,0 +1,6 @@
+<launch>
+  <!-- 只读诊断，不执行停车、失能或收回。 -->
+  <node pkg="kinco_lift_control" type="quick_home.py" name="quick_home_check" output="screen">
+    <param name="check_only" type="bool" value="true"/>
+  </node>
+</launch>

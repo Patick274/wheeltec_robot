@@ -32,7 +32,7 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 
 - 手柄推杆或扣扳机即连续动作，松手即停；/joy 断流 0.5 s 自动急停并需回中（12-15 已实测关机/拔接收器后 /joy 可靠停更，断链可检测）。无线接收器若出现重发旧值的新硬件行为，不能只看 /joy 频率。RB 使能底盘和升降。第一次 LB 停止并失能升降，底盘当帧停车但保留武装。释放后再次 LB 请求回下限位，回位期间锁定底盘。RB 先中断回位、确认停稳失能，再重新确认并使能。RB 不自动重锚。
 - 只读排查时对照 `/joy`、`/manual/joy_result` 和 `/lift/status`。LB 后仍有有效帧，说明 ROS 输入仍在。若出现 `lift_disable rejected`，以驱动器反馈和拒绝原因为准。若出现 `joy_stream timeout`，查接收器、joy_node 和主机日志。
-- 受监督收回须满足 `enabled=false`、`drive_enabled=false`、`busy=false`、`frame_confirmed=true`，无故障且底盘停稳。再次 LB 还要求首次失能成功、操纵件回中、停止补发结束。A/B 只切换模式。节点重启后计数异常时，暂停收回并独立核实物理位置。不要用重锚绕过检查。
+- 受监督收回须满足 `enabled=false`、`drive_enabled=false`、`busy=false`、`frame_confirmed=true`，无故障且底盘停稳。再次 LB 还要求首次失能成功、操纵件回中、停止补发结束。固定差速，A/B/Y不映射。RB和第二次LB自动执行坐标确认，无须按Y。节点重启后计数异常时，暂停收回并独立核实物理位置。不要用重锚绕过检查。
 - 试验报告中的 `joy_results` 列出手柄事件，`lift_sessions` 记录各会话的起止计数。跨会话差值可能包含真实运动，不能单独证明原点漂移。
 - `/outdoor_guard/state` 启动为 `manual / startup`。导航和 HX 默认均未授权。两项 SetBool 服务为 `/outdoor_guard/arm_navigation` 和 `/outdoor_guard/arm_remote`。任一传 false 都撤销授权。仅在现场允许测试后才可申请对应模式。
 - 申请要求人工通道静默超过 0.5 s、有效融合扫描、无已知未结束目标。导航还需 0.6 s 内的目标状态，并在授权后创建新目标。10 s 内无首条获准命令即失效。导航和 HX 的试验软件上限为 0.15 m/s 和 0.25 rad/s，按比例缩放，未实测停车距离。
@@ -100,3 +100,13 @@ rosrun usb_cam calibrate_fisheye.py --pairs "$RUN/pairs.yaml" --intrinsics "$RUN
 ```
 
 输出 `pairs.pose.yaml`。独立检查 `T_parent_optical` 的方向、实测距离、保留参照点投影和 `reprojection_px`，确认后才将 `mount_tf` 字符串传给 wheeltec_cam.launch。默认不发布安装 TF。若相机随升降杆运动，还需单独提供从底盘到活动安装件的动态变换。不能把相机固定在 map 上。
+
+## 收回失败与LB断流排查补充
+
+quick_home.launch现为无参数一键入口，自动停车、等待新反馈停稳并失能后请求正式升降服务收回。只读检查使用独立quick_home_check.launch。服务接受后允许最多5秒等待启动帧，随后持续监督，避免旧空闲帧触发误停。
+
+收回入口仍检查底盘停稳。运行期另有可选home_odom_spike_grace_s，默认0，沿用严格规则。非零值最多0.15秒，候选0.1秒须核对实测波形。累计里程计运动超过5mm或角度超过0.01rad仍停止，累计预算仅在持续静止后恢复。该估计不能证明物理停稳，不能修复坐标跳变或CAN失联。
+
+排查LB与USB重连时，可在机器人已运行的环境中只读采集。执行 python3 src/turn_on_wheeltec_robot/scripts/field_check.py record --seconds 60 --kernel 。
+
+同一目录输出trial.bag、kernel.jsonl和kernel.stderr。内核日志权限不足时见stderr，录包继续。LB产生service_begin keyboard_stop、service_begin lift_disable和返回的service_s耗时。将其与/joy停更和内核USB disconnect/reconnect时间对齐，才能判断先后。服务阻塞可以影响控制回调，USB断开需要主机侧证据。不要仅凭震动或dev_ff为空认定原因。

@@ -1,6 +1,8 @@
 import json
 import sys
 import unittest
+import tempfile
+from unittest.mock import Mock, patch
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -8,6 +10,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
 class StopReport(unittest.TestCase):
+    def test_kernel_collection_closes_on_record_failure(self):
+        from field_check import kernel_record
+        proc = Mock()
+        with tempfile.TemporaryDirectory() as folder, patch('field_check.subprocess.Popen', return_value=proc):
+            with self.assertRaisesRegex(RuntimeError, 'bag failed'):
+                with kernel_record(Path(folder), True):
+                    raise RuntimeError('bag failed')
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=2)
+
+    def test_kernel_logger_absence_does_not_prevent_bag_recording(self):
+        from field_check import kernel_record
+        with tempfile.TemporaryDirectory() as folder, patch('field_check.subprocess.Popen', side_effect=OSError('missing')):
+            with kernel_record(Path(folder), True):
+                recorded = True
+            self.assertTrue(recorded)
+            self.assertIn('missing', (Path(folder)/'kernel.stderr').read_text(encoding='utf8'))
     def test_lift_restart_and_lb_diagnostics(self):
         from field_check import summarize
         def status(session, counts):

@@ -112,10 +112,12 @@ class LiftConfig:
 
 class LiftController:
     """维护一个轴的会话状态;所有命令串行执行,不排队叠加运动."""
-    def __init__(self, sdo, config, interlock, speed_limit=None, recovery_interlock=None):
+    def __init__(self, sdo, config, interlock, speed_limit=None, recovery_interlock=None,
+                 home_running_interlock=None):
         self.sdo, self.cfg, self.interlock = sdo, config, interlock
         self.speed_limit = speed_limit or (lambda: self.cfg.max_rpm)
         self.recovery_interlock = recovery_interlock or interlock
+        self.home_running_interlock = home_running_interlock or self.recovery_interlock
         self.lock = threading.RLock()
         self.connected = self.armed = self.busy = False
         self.stopping = False  # 已请求停机,但尚未由反馈确认停稳.
@@ -637,7 +639,9 @@ class LiftController:
         外部清零(如keyboard_stop)不能悄悄冻结恢复,彻底停止用/lift/stop.
         """
         if self.home_active:
-            self._check_escape_interlock()
+            reason = self.home_running_interlock()
+            if reason:
+                raise LiftError(reason)
             if abs(self.velocity) > self.cfg.velocity_raw(self.home_cruise * 1.25 + 1):
                 raise LiftError('Home feedback speed exceeds requested envelope.')
             if self.position > self.home_lowest + self._tolerance_counts():

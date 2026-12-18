@@ -83,6 +83,9 @@ base_odom_topic: /odom
 base_command_topic: /cmd_vel
 odom_timeout_s: 0.5
 base_stationary_s: 1.0
+# 收回入口仍须严格停车。运行时尖峰滤波默认关闭，实测确认振动持续时间后再设0.1（最多0.15）。
+# 开启时累计位移预算5mm、角度预算0.01rad；真实非零指令、失联、非法反馈仍立即拦截。
+home_odom_spike_grace_s: 0.0
 # R2静止判定:指令死区/噪声地板两级生效;motion键目前只参与阈值合法性校验,无独立分支.
 base_linear_cmd_deadband_m_s: 0.001
 base_angular_cmd_deadband_rad_s: 0.002

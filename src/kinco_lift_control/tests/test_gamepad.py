@@ -61,11 +61,11 @@ class GamepadTests(unittest.TestCase):
             for case in ('ownership', 'edge', 'short', 'nan', 'late', 'reconnect', 'startup',
                          'disable', 'neutral', 'enable_neutral', 'held_enable', 'release',
                          'conflicting', 'disconnect', 'continuous', 'base_disarmed',
-                         'both_triggers', 'y_confirm_only', 'single_a_mode',
+                         'both_triggers', 'unused_buttons', 'fixed_diff',
                          'confirm_rejected', 'lb_result', 'lb_link', 'rb_retry',
                          'lb_home', 'home_held', 'home_armed', 'home_interrupt',
                          'home_interrupt_rejected', 'home_interrupt_held', 'home_lost', 'lb_held',
-                         'lb_disable_rejected', 'home_no_zero'):
+                         'lb_disable_rejected', 'lb_confirm_rejected', 'home_no_zero'):
                 with self.subTest(case=case):
                     result = run_compiler_process([exe, case], env=env)
                     self.assertEqual(result.returncode, 0)

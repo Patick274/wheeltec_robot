@@ -1,17 +1,4 @@
 <launch>
-  <!-- 2026-12-03: 仅为正式lift节点的服务客户端,不再打开CAN。
-       先启动 start_all.launch keyboard:=false, 保留真实底盘反馈和lift节点。
-       现场完成门禁/限位验证并显式确认保留帧后,再执行本入口。
-       默认100rpm,故障/未确认坐标会拒绝;回执不等于已到家。
-       客户端等待下限位、停稳及撤使能反馈;中断/断更时尽力请求stop。
-       不再接受旧的cruise_rpm/approach_rpm参数;速度由lift节点配置控制。
-  -->
-  <arg name="lift_namespace" default="/lift"/>
-  <!-- check_only:=true 仅订阅反馈做预检，不调用任何服务。 -->
-  <arg name="check_only" default="false"/>
-  <node pkg="kinco_lift_control" type="quick_home.py" name="quick_home"
-        output="screen" required="true">
-    <param name="lift_namespace" value="$(arg lift_namespace)"/>
-    <param name="check_only" type="bool" value="$(arg check_only)"/>
-  </node>
+  <!-- 一键收回，复用已运行的底盘与升降节点。自动停车、失能后受监督下降。 -->
+  <node pkg="kinco_lift_control" type="quick_home.py" name="quick_home" output="screen"/>
 </launch>

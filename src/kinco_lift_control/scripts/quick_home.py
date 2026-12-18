@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""收回客户端:只调用正式lift节点,不打开CAN、不自动复位或确认坐标.
+"""一键收回客户端，自动停车、停稳失能，复用正式lift节点。
 
-先运行底盘+lift且关闭键盘客户端,人工核实保留帧。客户端中断/反馈断更尽力调用stop。
+复用已有底盘和lift。下限位可自动核验参考，悬空不自动重锚。中断/反馈断更尽力调用stop。
 """
 import json
 import threading
@@ -9,7 +9,8 @@ import time
 
 import rospy
 from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, SetBool
+from geometry_msgs.msg import Twist
 
 
 def banner(ok, message):
@@ -25,10 +26,15 @@ class HomeClient:
         self.lock = threading.Lock()
         self.status, self.status_time = {}, None
         self.status_count = 0
+        self.preparing = False
         self.sub = rospy.Subscriber(self.ns + '/status', String, self.status_cb, queue_size=1)
         if not self.check_only:
             self.home = rospy.ServiceProxy(self.ns + '/home_to_lower_limit', Trigger)
             self.stop = rospy.ServiceProxy(self.ns + '/stop', Trigger)
+            self.halt = rospy.ServiceProxy(self.ns + '/keyboard_stop', Trigger)
+            self.disable = rospy.ServiceProxy(self.ns + '/enable', SetBool)
+            self.reference = rospy.ServiceProxy(self.ns + '/reference_here', Trigger)
+            self.base_stop = rospy.Publisher('/cmd_vel_teleop', Twist, queue_size=1)
 
     def status_cb(self, msg):
         try:
@@ -72,6 +78,65 @@ class HomeClient:
         if reasons:
             raise RuntimeError('，'.join(reasons))
 
+    def prepare_home(self, session_id):
+        """一个启动命令完成常规准备，不伪造反馈或静默重锚悬空坐标。"""
+        deadline = time.monotonic() + 8
+        halted = disabled = referenced = False
+        after_action = None
+        while not rospy.is_shutdown() and time.monotonic() < deadline:
+            state, stamp = self.snapshot()
+            if state.get('session_id') != session_id:
+                raise RuntimeError('准备期间升降节点重启，请检查节点退出原因。')
+            if state.get('recovering'):
+                raise RuntimeError('已有回位任务正在执行，请勿重复启动。')
+            self.base_stop.publish(Twist())
+            if after_action is not None and stamp <= after_action:
+                time.sleep(.05)
+                continue
+            if not state.get('frame_confirmed') and not state.get('lower_limit'):
+                raise RuntimeError('悬空坐标未确认，无法自动收回；当前计数 {}。'
+                                   '程序不会自动重锚异常计数。'.format(state.get('position_counts')))
+            if state.get('enabled') or state.get('busy') or state.get('stopping'):
+                if not halted:
+                    self.preparing = True
+                    result = self.halt()
+                    if not result.success:
+                        raise RuntimeError('停车请求失败：' + result.message)
+                    halted = True
+                    after_action = time.monotonic()
+                    rospy.loginfo('正在自动停车，等待实测停稳。')
+                    time.sleep(.05)
+                    continue
+                if state.get('busy') or state.get('stopping'):
+                    time.sleep(.05)
+                    continue
+            if state.get('enabled') or state.get('drive_enabled'):
+                if not disabled:
+                    self.preparing = True
+                    result = self.disable(False)
+                    if not result.success:
+                        raise RuntimeError('自动失能失败：' + result.message)
+                    disabled = True
+                    after_action = time.monotonic()
+                    rospy.loginfo('正在自动失能，等待驱动器反馈。')
+                time.sleep(.05)
+                continue
+            if not state.get('frame_confirmed'):
+                if not referenced:
+                    self.preparing = True
+                    result = self.reference()
+                    if not result.success:
+                        raise RuntimeError('下限位原点核验失败：' + result.message)
+                    referenced = True
+                    after_action = time.monotonic()
+                time.sleep(.05)
+                continue
+            if state.get('home_interlock'):
+                time.sleep(.05)
+                continue
+            return state
+        raise RuntimeError('自动准备未完成：请松开遥控器和键盘，核对实时停车反馈。')
+
     def run(self):
         attempted = complete = False
         try:
@@ -86,28 +151,37 @@ class HomeClient:
             if self.status_count < 2:
                 raise RuntimeError('未收到持续更新的 /lift/status，请检查升降节点。')
             state, _ = self.snapshot()
-            self.check_ready(state)
             if self.check_only:
+                self.check_ready(state)
                 if any(state.get(k) is None for k in ('drive_enabled', 'home_interlock', 'velocity_rpm', 'session_id')):
                     raise RuntimeError('状态字段不全，请核对 lift_node 版本。')
                 banner(True, '只读预检未发现阻断项。未发出收回指令，仍需现场核实坐标和限位。')
                 return 0
             session_id = state.get('session_id')
+            state = self.prepare_home(session_id)
             attempted = True
             result = self.home()
             if not result.success:
                 attempted = False
+                self.preparing = False
                 rospy.logerr('Home rejected: %s', result.message)
                 banner(False, '收回请求被拒绝: ' + result.message)
                 return 1
             rospy.loginfo('Home accepted; waiting for fresh lower-limit and standstill feedback.')
             # 服务调用期间仍可能收到旧的空闲帧，等待应答后的下一份反馈。
             started = time.monotonic()
+            entered_recovery = False
             while not rospy.is_shutdown() and time.monotonic() - started < 1810:
                 state, stamp = self.snapshot()
+                self.base_stop.publish(Twist())
                 if stamp > started:
-                    if state.get('session_id') != session_id or state.get('frame_confirmed') is not True:
+                    if state.get('session_id') != session_id:
                         raise RuntimeError('升降节点会话变更或坐标确认丢失，无法确认回位。')
+                    if state.get('frame_confirmed') is not True:
+                        if entered_recovery or time.monotonic() - started >= 5:
+                            raise RuntimeError('坐标确认丢失，无法确认回位。')
+                        time.sleep(0.05)
+                        continue
                     if (state.get('busy') is False and state.get('enabled') is False
                             and not state.get('drive_enabled')
                             and state.get('lower_limit') is True and not state.get('recovering')
@@ -116,7 +190,13 @@ class HomeClient:
                         rospy.loginfo('Home complete: lower limit active, stopped and disabled.')
                         banner(True, '已回位: 新鲜反馈确认下限位有效、停稳且撤使能。')
                         return 0
-                    if not state.get('recovering'):
+                    if state.get('recovering'):
+                        entered_recovery = True
+                    elif not entered_recovery and time.monotonic() - started < 5:
+                        # ROS反馈与服务回执不同步，允许等待启动帧，故障/失联仍立即处理。
+                        time.sleep(0.05)
+                        continue
+                    else:
                         raise RuntimeError('Home interrupted or did not enter recovery; inspect /lift/status.')
                 time.sleep(0.05)
             raise RuntimeError('Home client shutdown/timeout; requesting stop.')
@@ -125,7 +205,7 @@ class HomeClient:
             banner(False, '收回未完成: ' + str(exc))
             return 1
         finally:
-            if attempted and not complete:
+            if (attempted or self.preparing) and not complete:
                 try:
                     result = self.stop()
                     if not result.success:

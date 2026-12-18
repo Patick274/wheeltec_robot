@@ -43,6 +43,9 @@ class LiftNode:
         if not self.simulate and not require_feedback:
             raise LiftError('Physical operation requires fresh chassis feedback.')
         self.allow_moving = bool(params.get('allow_lift_while_base_moving', True))
+        self.home_spike_grace = float(params.get('home_odom_spike_grace_s', 0))
+        if not math.isfinite(self.home_spike_grace) or not 0 <= self.home_spike_grace <= 0.15:
+            raise LiftError('home_odom_spike_grace_s must be within 0..0.15.')
         self.base_motion_requested = False
         # 自动底盘请求只参与许可握手(心跳丢失即撤销);速度帽不看它,只看/cmd_vel命令.
         self.base_auto_hold = False
@@ -69,7 +72,8 @@ class LiftNode:
         sdo = SdoClient(transport, node_id, float(params.get('sdo_timeout_s', 0.15)))
         self.axis = LiftController(sdo, self.cfg,
                                    self.parking.health_reason if self.allow_moving else self.parking.reason,
-                                   self.current_speed_cap, recovery_interlock=self.parking.reason)
+                                   self.current_speed_cap, recovery_interlock=self.parking.reason,
+                                   home_running_interlock=lambda: self.parking.home_running_reason(self.home_spike_grace))
         # rospy.on_shutdown只在signal_shutdown时运行;崩溃退出的未处理异常不触发它,
         # 必须另挂解释器级兜底,否则驱动器残留60FF继续溜车(2026-10-27事故).
         atexit.register(self.failsafe_shutdown)
@@ -372,6 +376,8 @@ class LiftNode:
         status.update(session_id=self.session_id, simulate=self.simulate, motion_allowed=self.cfg.motion_enabled,
                       parking_interlock=(self.parking.health_reason() if self.allow_moving else self.parking.reason()),
                       home_interlock=self.parking.reason(),
+                      home_running_interlock=self.parking.home_running_reason(self.home_spike_grace),
+                      home_odom_spike_grace_s=self.home_spike_grace,
                       base_speed_limit_rpm=self.current_speed_cap(),
                       base_motion_requested=self.base_motion_requested,
                       base_auto_hold=self.base_auto_hold,

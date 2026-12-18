@@ -63,6 +63,19 @@ class HomeTests(unittest.TestCase):
         self.assertFalse(self.axis.recovering)
         self.assertFalse(self.bus.enabled)
 
+    def test_home_runtime_policy_does_not_change_strict_entry(self):
+        self.parking = 'Chassis not settled'
+        self.axis.home_running_interlock = lambda: ''
+        with self.assertRaisesRegex(LiftError, 'not settled'):
+            self.start()
+        self.parking = ''
+        self.start()
+        self.parking = 'dwell restarted'
+        self.axis.poll()  # 运行时独立策略允许短尖峰，不重新要求入口静止等待。
+        self.axis.home_running_interlock = lambda: 'Measured motion persists'
+        with self.assertRaisesRegex(LiftError, 'persists'):
+            self.axis.poll()
+
     def test_rb_interrupt_retains_frame_and_allows_manual_reenable(self):
         self.start()
         self.axis.interrupt_home()

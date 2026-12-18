@@ -17,13 +17,13 @@
 // 键位映射(全部可在 launch 中改参数):
 //   左摇杆  axes[1]=前后, axes[0]=转向            (底盘, 须先按RB武装)
 //   右摇杆  axes[4]=线速度倍率, axes[3]=角速度倍率 (0~2倍)
-//   A buttons[0]=普通转向模式，B buttons[1]=麦轮平移模式
+//   固定差速，A/B不映射，不支持横向平移。
 //   RT axes[5]=升降柱升, LT axes[2]=升降柱降 (扳机静息+1.0, 扣过半程生效,
 //     按住连续动, 松手停; 两扳机同扣=冲突不动)
 //   RB buttons[5]=一键确认坐标+使能: 坐标确认和升降使能均成功后武装，禁止自动重锚
 //   LB buttons[4]=首次失能升降并保留底盘武装，释放后再次按下请求回下限位。
 //   回位期间锁定底盘，RB中断回位并在停稳后重新使能。
-//   Y  buttons[3]=单独确认坐标(RB已含, 备)
+//   Y不映射；坐标确认在RB使能和第二次LB回位前自动执行。
 //   X 与十字键不映射。
 //
 // 发布/服务接口与 combined_keyboard.py 完全一致:
@@ -47,8 +47,6 @@ public:
     pnh.param<int>("axis_angular", axis_angular_, 0);
     pnh.param<int>("axis_scale_linear", axis_scale_lin_, 4);
     pnh.param<int>("axis_scale_angular", axis_scale_ang_, 3);
-    pnh.param<int>("btn_mode_normal", btn_mode_normal_, 0);    // A
-    pnh.param<int>("btn_mode_mecanum", btn_mode_mecanum_, 1);  // B
     pnh.param<double>("vlinear", vlinear_, 0.3);
     pnh.param<double>("vangular", vangular_, 1.0);
     // 升降参数: RT/LT 扳机, 轴值低于阈值(默认0.0=半程)生效
@@ -57,7 +55,6 @@ public:
     pnh.param<int>("axis_lift_down", axis_lift_down_, 2); // LT
     pnh.param<double>("lift_trigger_below", lift_trigger_below_, 0.0);
     pnh.param<double>("lift_dir_sign", lift_dir_sign_, 1.0);  // 方向反了取 -1
-    pnh.param<int>("btn_lift_confirm", btn_lift_confirm_, 3);  // Y
     pnh.param<int>("btn_lift_enable", btn_lift_enable_, 5);    // RB 确认+使能
     pnh.param<int>("btn_lift_disable", btn_lift_disable_, 4);  // LB 停止+失能
     // /joy 新鲜度: 超过该时长没收到帧视为手柄掉线。
@@ -65,8 +62,7 @@ public:
     pnh.param<double>("joy_timeout", joy_timeout_, 0.5);
 
     for (int index : {axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_,
-                      axis_lift_up_, axis_lift_down_, btn_mode_normal_, btn_mode_mecanum_,
-                      btn_lift_confirm_, btn_lift_enable_, btn_lift_disable_})
+                      axis_lift_up_, axis_lift_down_, btn_lift_enable_, btn_lift_disable_})
       if (index < 0) throw std::invalid_argument("negative joy index");
     if (!(lift_trigger_below_ > -1.0 && lift_trigger_below_ < 1.0) ||
         std::abs(lift_dir_sign_) != 1 ||
@@ -78,11 +74,7 @@ public:
     need_axes_ = (size_t)std::max(axis_linear_, std::max(axis_angular_,
                   std::max(axis_scale_lin_, std::max(axis_scale_ang_,
                   std::max(axis_lift_up_, axis_lift_down_))))) + 1;
-    need_buttons_ = (size_t)std::max(btn_mode_normal_,
-                    std::max(btn_mode_mecanum_,
-                    std::max(btn_lift_confirm_,
-                    std::max(btn_lift_enable_,
-                             btn_lift_disable_)))) + 1;
+    need_buttons_ = (size_t)std::max(btn_lift_enable_, btn_lift_disable_) + 1;
 
     base_pub_ = nh_.advertise<geometry_msgs::Twist>("cmd_vel", 1);
     lift_pub_ = nh_.advertise<std_msgs::Int8>(lift_ns_ + "/keyboard_command", 1);
@@ -185,18 +177,10 @@ private:
     if (ang_key > 0) ang_z = vangular_;
     else if (ang_key < 0) ang_z = -vangular_;
 
-    if (mec_mode_)
-    {
-      base_cmd_.linear.y = 0.2 * acce_z * ang_z;  // 麦轮左右平移
-      base_cmd_.linear.x = lin_x * acce_x;
-      base_cmd_.angular.z = 0.0;
-    }
-    else
-    {
-      base_cmd_.linear.x = lin_x * acce_x;
-      base_cmd_.linear.y = 0.0;
-      base_cmd_.angular.z = dir * ang_z * acce_z;
-    }
+    // 固定差速，横向速度始终为零。
+    base_cmd_.linear.x = lin_x * acce_x;
+    base_cmd_.linear.y = 0.0;
+    base_cmd_.angular.z = dir * ang_z * acce_z;
     // 底盘未武装或正在回位时不出指令
     base_active_ = armed_ && !home_requested_ && ((std::fabs(base_cmd_.linear.x) > 1e-6) ||
                               (std::fabs(base_cmd_.linear.y) > 1e-6) ||
@@ -227,8 +211,7 @@ private:
       if (callTrigger(interrupt_cli_, "interrupt_home"))
       {
         home_requested_ = false;
-        if (!disable && !off_center && !joy->buttons[btn_lift_confirm_] &&
-            !joy->buttons[btn_mode_normal_] && !joy->buttons[btn_mode_mecanum_])
+        if (!disable && !off_center)
           callConfirmEnable();
         else
           report("manual", false, "Home stopped; release controls and press RB again");
@@ -243,8 +226,7 @@ private:
       const bool was_neutral = !need_neutral_ && now >= handover_until_;
       if (need_neutral_)
       {
-        need_neutral_ = now < handover_until_ || off_center || lift_needs_release_ ||
-            std::any_of(joy->buttons.begin(), joy->buttons.end(), [](int b){return b != 0;});
+        need_neutral_ = now < handover_until_ || off_center || lift_needs_release_ || enable || disable;
         base_active_ = false;
         lift_dir_ = 0;
       }
@@ -255,10 +237,8 @@ private:
         publishCommands();
         if (lb_ready_ && !home_requested_)
         {
-          if (!was_neutral || off_center || enable ||
-              joy->buttons[btn_lift_confirm_] || joy->buttons[btn_mode_normal_] ||
-              joy->buttons[btn_mode_mecanum_])
-            report("home", false, "Release sticks, triggers and other buttons before second LB");
+          if (!was_neutral || off_center || enable)
+            report("home", false, "Release sticks and triggers; do not press RB with second LB");
           else if (now < neutral_until_)
             report("home", false, "Stop still settling; wait and press LB again");
           else
@@ -266,7 +246,9 @@ private:
             // 收回不再补发零方向，避免取消刚启动的受监督任务。
             neutral_until_ = 0;
             lift_was_active_ = false;
-            home_requested_ = callTrigger(home_cli_, "home_to_lower_limit");
+            // LB回位也包含原Y的坐标确认，失败不启动下降。
+            if (callTrigger(confirm_cli_, "confirm_keyboard_coordinates"))
+              home_requested_ = callTrigger(home_cli_, "home_to_lower_limit");
             if (home_requested_) lb_ready_ = false;
           }
         }
@@ -288,36 +270,16 @@ private:
       prev_buttons_ = joy->buttons;
       return;
     }
-    // 扳机未松开时不同时确认或使能。
-    const int services = joy->buttons[btn_lift_enable_] + joy->buttons[btn_lift_confirm_];
-    if (services > 1 || (services && (off_center || joy->buttons[btn_mode_normal_] ||
-                                     joy->buttons[btn_mode_mecanum_])))
+    // 只有RB上升沿执行确认和使能。A/B/X/Y及十字键没有控制动作。
+    if (enable && !prev_buttons_[btn_lift_enable_])
     {
-      lift_needs_release_ = true;
-      lift_dir_ = 0;
-      prev_buttons_ = joy->buttons;
-      publishCommands();
-      return;
-    }
-    // 按钮只在 0 -> 1 时触发。
-    for (size_t i = 0; i < joy->buttons.size(); ++i)
-    {
-      if (!joy->buttons[i] || prev_buttons_[i])
-        continue;  // 只看 0->1 跳变
-      if ((int)i == btn_mode_normal_)
+      if (off_center)
       {
-        mec_mode_ = false;
-        ROS_INFO("mode: normal steering");
+        lift_needs_release_ = true;
+        lift_dir_ = 0;
+        publishCommands();
       }
-      else if ((int)i == btn_mode_mecanum_)
-      {
-        mec_mode_ = true;
-        ROS_INFO("mode: mecanum strafe");
-      }
-      else if ((int)i == btn_lift_confirm_)
-        callTrigger(confirm_cli_, "confirm_keyboard_coordinates");
-      else if ((int)i == btn_lift_enable_)
-        callConfirmEnable();
+      else callConfirmEnable();
     }
     prev_buttons_ = joy->buttons;
   }
@@ -371,8 +333,18 @@ private:
   bool callTrigger(ros::ServiceClient& cli, const char* name)
   {
     std_srvs::Trigger srv;
+    const double began = serviceBegin(name);
     if (!cli.call(srv)) return report(name, false, "service unavailable");
-    return report(name, srv.response.success, srv.response.message);
+    return report(name, srv.response.success, srv.response.message +
+                  " service_s=" + std::to_string(ros::SteadyTime::now().toSec() - began));
+  }
+
+  double serviceBegin(const char* name)
+  {
+    std_msgs::String msg;
+    msg.data = std::string("service_begin ") + name;
+    result_pub_.publish(msg);
+    return ros::SteadyTime::now().toSec();
   }
 
   void callConfirmEnable()
@@ -396,9 +368,11 @@ private:
     std_srvs::SetBool srv;
     srv.request.data = enabled;
     const char* action = enabled ? "lift_enable" : "lift_disable";
+    const double began = serviceBegin(action);
     const bool received = enable_cli_.call(srv);
     const bool ok = received && srv.response.success;
     std::string detail = received ? srv.response.message : "service unavailable";
+    detail += " service_s=" + std::to_string(ros::SteadyTime::now().toSec() - began);
     if (!enabled)
       detail = (ok ? "Lift disarmed; chassis arm retained; " :
                      "Lift commands disarmed, drive disable unconfirmed; check /lift/status; ") + detail;
@@ -415,15 +389,13 @@ private:
   ros::WallTimer timer_;
 
   int axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_;
-  int btn_mode_normal_, btn_mode_mecanum_;
   double vlinear_, vangular_;
   std::string lift_ns_;
   int axis_lift_up_, axis_lift_down_;
   double lift_trigger_below_, lift_dir_sign_;
-  int btn_lift_confirm_, btn_lift_enable_, btn_lift_disable_;
+  int btn_lift_enable_, btn_lift_disable_;
   size_t need_axes_, need_buttons_;
 
-  bool mec_mode_ = false;
   bool lb_ready_ = false, home_requested_ = false, lift_armed_ = false;
   bool armed_ = false;
   bool base_active_ = false, base_was_active_ = false;

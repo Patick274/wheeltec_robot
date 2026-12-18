@@ -1,0 +1,83 @@
+# ============================================================
+# 工作日志 daily_12_18 (2026-12-18, Claude现场)
+# 时间窗: 2026-12-17 23:12 ~ 12-18 00:35 PST
+# 主题: Codex版(00b0297)部署测试 → 周期性lift_node exit 1死亡根因追查 → 编码器帧两次重标
+# ============================================================
+
+date: 2026-12-18
+robot: wheeltec senior + Kinco FD125 升降柱 (SMK60S-0040 电机, 4190mm 行程, 24V 供电)
+scope: Codex版离线验证+实机quick_home/手柄测试; lift_node周期性exit 1死亡取证; 编码器帧漂移两次重标
+
+# ---------- Codex版离线验证(Jetson原生) ----------
+离线验证:
+  kinco_lift_control套件: 289/289 (含POSIX补跑, unittest discover, 37s)
+  field_check底盘工具: 23/23
+  joy C++回调: 34/34 (test/joy_callbacks.cpp自含mock, Jetson原生g++编译+桩头法,
+    覆盖新键位：RB确认+使能/LB停止失能/二次LB确认+回位/A/B/Y无动作/固定差速)
+  部署: Python经devel relay即时生效; C++ joycontrol catkin_make重建后systemd重启
+
+# ---------- quick_home一键收回实测 ----------
+quick_home:
+  拒绝路径(设计行为): 压限位读数107778 vs 配置54908, 跨会话漂+52870≈1.81mm>1mm容差
+    → 按Codex日志"不能用放开坐标条件掩盖"正确拒绝。
+  成功路径×2：zones两次平移(+52870→107778; 后-59729→48049)后均干净完成:
+    新鲜反馈确认下限位有效、停稳、撤使能、reference建立(pos_mm≈0)。
+  手柄链路: RB确认+使能(含悬空_confirm_midair路径)✓, RT/LT升降✓, LB停止失能✓,
+    joy_result服务日志(service_begin/accepted/rejected+service_s)全程正确记录。
+  未完成: LB×2手柄回家全流程(两次分别被互锁振停与帧跳打断, 未走通)。
+
+# ---------- lift_node周期性exit 1死亡(核心追查) ----------
+exit1死亡追查:
+  现象: lift_node周期性"process has died exit code 1" → roslaunch全栈shutdown →
+    systemd Restart=always 10s重建(=12-17日志"systemd自动重建"的真相)。
+    每次重建丢lift会话(参考/确认), 是今晚测试反复被打断的原因。
+  规模: 10-27以来29次(lift_node; 另有28次quick_home客户端设计性失败退出, 统计须分开),
+    12-16爆10次、12-17爆14次(含19:10/19:23 CAN毒化时段), 12-18凌晨1次。
+  签名: 干净rospy signal_shutdown[atexit] + 连接有序拆除 + 退出码1,
+    无Traceback(本地.log与rosout.log均无)、无logfatal、无-stdout.log(stderr空)。
+  已排除(实测/查证):
+    - 外部SIGINT/SIGTERM：实测rospy节点被杀=exit 0(实验2次), 非1
+    - rosnode kill(XMLRPC shutdown)：实测=exit 0
+    - master先死：master死于lift之后的级联
+    - churn监测(wait_for_message循环~25Hz重连)：第4次死亡(00:19:44)前日志零churn,
+      且停掉churn后仍死 → 推翻(此前误判, 但持久订阅仍是对的监测方式)
+    - 库内/SystemExit：全库仅lift_node.py:447一处且必须先logfatal(日志无FATAL)
+    - rospy自身/cron/timer/web_param/其他AI会话/joystick Codex重写码：均无此逻辑
+  关联线索: 今晚3/3死亡都紧跟"运动+LB失能"0.6-0.7秒; 但python复现(真运动37.6mm
+    +keyboard_stop+disable)存活 → 非确定性, 与joycontrol心跳流/C++调用方的差异待查。
+  昨19:38变体: SIGINT(signal-2)后unregister traceback(master已不可达)→exit 1;
+    证明stderr确实会落lift-9.log → 今晚无traceback=无未捕获异常=干净主动exit。
+  结论: 真凶未定。机制指向"干净SystemExit(1)", 唯一代码路径(lift_node.py:447)需
+    logfatal却全程缺失——矛盾。下一步：在服务里给节点加退出捕获wrapper(记录退出码
+    +wstatus+faulthandler), 活捉退出瞬间。
+
+# ---------- 编码器帧持续漂移(硬件最高优先重申) ----------
+帧漂移:
+  会话内发作: 23:54→23:59 读数3058078→88576(跳-2979502≈-102mm, 机构未动),
+    poll帧校验正确失效锁存("Confirmed encoder frame/precision/limits changed")。
+    注：该时段用户实际跑过quick_home下行, 读数跳变量级与真实位移混叠, 两因素并存。
+  跨会话漂移: 压限位读数序列 54908→52910→107778→48049。
+    今晚两次重标：+52870(12-17晚, 提交6a1164b), -59729(12-18凌晨, 提交090b535)。
+  直连nudge_down实测: 停服务→直连CAN 100rpm下行→bit0触发47653/settle48049,
+    15mm/6s安全帽未触发, 干净撤使能(脚本/tmp/nudge_down.py, 同构nudge_up.py)。
+  磁铁测试: 下限位线100%响应(bit0跟随), 上限位开关本体好(12-01灯随磁铁),
+    X3接触仍是薄弱点(12-01悬空/12-18下限位线正常)。
+  判断: 编码器多圈/帧可信度问题持续存在, 硬件查因(电池/X4/线束/CAN终端电阻)
+    仍是最高优先待办, 软件重标只是续命。
+
+# ---------- 互锁振停复现 ----------
+互锁振停:
+  23:54:15 回家下行到~101mm时 "Chassis has not remained stationary long enough"
+    中止锁存(=12-17日志"5跑3中"的odom尖峰重置静止计时, 现场再复现)。
+  Codex已加参数 home_odom_spike_grace_s(默认0=严格旧行为), 候选0.1s须现场波形验证。
+  00:09:54 帧校验失效锁存("Confirmed encoder frame/precision/limits changed")——
+    6410:3精度读取或帧位置校验异常, 与CAN毛刺/编码器漂移同源待分。
+
+# ---------- 收尾待办 ----------
+收尾待办:
+  - 真凶捕获：服务加节点退出wrapper(退出码/wstatus/PYTHONFAULTHANDLER), 下次死亡拿实证。
+  - 死亡守望修正："process has died"写在roslaunch日志而非rosout.log, 监测目标需换。
+  - LB×2手柄回家复测：待帧稳定后重跑完整序列(RB→RT→LB→LB)。
+  - 尖峰宽容波形验证：录一次回家全程/odom波形, 定量后决定0.1s是否开。
+  - 硬件查因(最高优先)：电池/X4/线束/CAN终端电阻万用表查, 对应编码器帧漂移+CAN毛刺。
+  - 手柄USB重枚举：joy_stream device_lost/timeout/online振荡持续(停车保护正确响应)。

@@ -25,6 +25,7 @@ from kinco_lift.canopen import CanError, SdoClient, SocketCan
 from kinco_lift.controller import LiftConfig, LiftController, LiftError, LiftReject
 from kinco_lift.interlock import ParkingInterlock
 from kinco_lift import persist
+from kinco_lift.exit_trace import record, run_traced
 from kinco_lift.simulator import SimulatedCan
 from dynamic_reconfigure.server import Server as DynServer
 from kinco_lift_control.cfg import LiftSpeedZonesConfig
@@ -36,6 +37,9 @@ class LiftNode:
         params = rospy.get_param('~', {})
         self.simulate = bool(params.get('simulate', False))
         self.session_id = uuid.uuid4().hex
+        self.home_id = None
+        self.interrupted_home_id = None
+        self.last_manual_input = None
         self.cfg = LiftConfig(params)
         # update_speed_zones热更新成功后写回此yaml;缺省不持久化只告警.
         self.config_path = params.get('config_path')
@@ -80,6 +84,7 @@ class LiftNode:
         self.action_lock = threading.RLock()  # ROS服务线程与轮询线程共享同一控制轴.
         self.closing = False
         self.status_pub = rospy.Publisher('~status', String, queue_size=1, latch=True)
+        self.manual_pub = rospy.Publisher('~manual_state', String, queue_size=1)
         self.height_pub = rospy.Publisher('~position_mm', Float64, queue_size=1)
         self.top_height_pub = rospy.Publisher('~top_height_m', Float64, queue_size=1)
         # 不锁存;底盘必须同时检查消息新鲜度,节点退出不能沿用旧许可.
@@ -108,6 +113,7 @@ class LiftNode:
             rospy.Service('~move', MoveLift, self.move),
             rospy.Service('~jog', JogLift, self.jog),
             rospy.Service('~enable_keyboard', SetBool, self.enable_keyboard),
+            rospy.Service('~prepare_manual', Trigger, self.prepare_manual),
             rospy.Service('~confirm_keyboard_coordinates', Trigger, self.confirm_keyboard),
             rospy.Service('~keyboard_stop', Trigger, self.keyboard_stop),
             rospy.Service('~update_speed_zones', UpdateSpeedZones, self.update_speed_zones)]
@@ -218,6 +224,60 @@ class LiftNode:
         """Trigger:人工复位故障和停止锁存,同时撤销会话零点."""
         return TriggerResponse(*self._run(self.axis.reset))
 
+    def feedback_detail(self):
+        s = self.axis.status()
+        return ('session={} SW=0x{:04X} drive={} rpm={} counts={} lower={} upper={} '
+                'frame={} error=0x{:04X}/0x{:04X} {}').format(
+                    self.session_id, s['statusword'], s['drive_enabled'], s['velocity_rpm'],
+                    s['position_counts'], s['lower_limit'], s['upper_limit'], s['frame_confirmed'],
+                    s['error_status'], s['error_status2'], s['message'])
+
+    def prepare_manual(self, req):
+        """RB 单次事务。只允许复用本节点已拥有的手动轴，绝不接管外部使能。"""
+        axis = self.axis
+        deadline = time.monotonic() + .35
+        generation = None
+        stage = '检查会话'
+        ready = False
+
+        def advance():
+            nonlocal generation, stage, ready
+            if axis.latched or axis.stopping or axis.sdo.poisoned:
+                raise LiftReject('Fault/stop or invalid CAN session: ' + axis.last_error)
+            if axis.recovering or axis.upper_escape_phase or (axis.armed and axis.control_mode != 3):
+                raise LiftReject('Another operation owns the lift; manual takeover blocked.')
+            if generation is None:
+                if axis.armed:
+                    axis.operator_halt()
+                generation = axis.manual_generation
+            if generation != axis.manual_generation:
+                raise LiftReject('New command during preparation; cancelled.')
+            stage = '检查停稳反馈'
+            axis.poll()
+            if axis.busy or abs(axis.velocity) > self.cfg.velocity_raw(1):
+                if time.monotonic() >= deadline:
+                    raise LiftReject('Standstill not confirmed within 350 ms.')
+                return
+            stage = '核验下限位或本会话坐标'
+            axis.confirm_keyboard_coordinates(resume=True)
+            if not axis.armed:
+                stage = '驱动使能握手'
+                axis.enable(keyboard=True)
+            stage = '核验手动使能反馈'
+            axis.poll()
+            if not axis.armed or not axis.word & 4 or axis.control_mode != 3 or axis.busy:
+                raise LiftError('Manual mode/standstill not confirmed by drive.')
+            axis.manual_generation += 1
+            axis.neutral_required = True
+            ready = True
+
+        while True:
+            with self.action_lock:
+                ok, message = self._run(advance)
+                if not ok or ready:
+                    return TriggerResponse(ok, '{} | {} | {}'.format(stage, message, self.feedback_detail()))
+            time.sleep(.025)
+
     def enable_keyboard(self, req):
         if req.data:
             return SetBoolResponse(*self._run(lambda: self.axis.enable(keyboard=True)))
@@ -247,11 +307,13 @@ class LiftNode:
             with self.action_lock:
                 ok, message = self._run(check_stop)
                 if not ok or generation is None or not axis.armed:
-                    return SetBoolResponse(ok, message)
+                    return SetBoolResponse(ok, '停稳与失能 | {} | {}'.format(message, self.feedback_detail()))
             time.sleep(0.025)
 
     def confirm_keyboard(self, req):
-        return TriggerResponse(*self._run(self.axis.confirm_keyboard_coordinates))
+        with self.action_lock:
+            ok, message = self._run(self.axis.confirm_keyboard_coordinates)
+            return TriggerResponse(ok, '坐标核验 | {} | {}'.format(message, self.feedback_detail()))
 
     def keyboard_stop(self, req):
         ok, message = self._run(self.axis.operator_halt)
@@ -319,7 +381,9 @@ class LiftNode:
         return config
 
     def keyboard_cb(self, msg):
-        self._run(lambda: self.axis.keyboard_command(msg.data))
+        with self.action_lock:
+            self.last_manual_input = time.monotonic()
+            self._run(lambda: self.axis.keyboard_command(msg.data))
 
     def reference(self, req):
         """Trigger:静止下限位处记零;不是自动找下限位."""
@@ -334,14 +398,23 @@ class LiftNode:
         return TriggerResponse(*self._run(self.axis.reference_from_frame))
 
     def home_to_lower_limit(self, req):
-        return TriggerResponse(*self._run(lambda: self.axis.home_to_lower_limit(
-            rospy.get_param('~home_cruise_rpm', 100),
-            rospy.get_param('~home_approach_rpm', 100))))
+        with self.action_lock:
+            ok, message = self._run(lambda: self.axis.home_to_lower_limit(
+                rospy.get_param('~home_cruise_rpm', 100),
+                rospy.get_param('~home_approach_rpm', 100)))
+            if ok:
+                self.home_id = uuid.uuid4().hex
+            return TriggerResponse(ok, 'home_id={} | {} | {}'.format(
+                self.home_id if ok else '-', message, self.feedback_detail()))
 
     def interrupt_home(self, req):
-        ok, message = self._run(self.axis.interrupt_home)
-        if not ok:
-            return TriggerResponse(ok, message)
+        with self.action_lock:
+            active = self.axis.home_active
+            ok, message = self._run(self.axis.interrupt_home)
+            if not ok:
+                return TriggerResponse(ok, message + ' | ' + self.feedback_detail())
+            if active:
+                self.interrupted_home_id = self.home_id
         result = self.enable_keyboard(SimpleNamespace(data=False))
         return TriggerResponse(result.success, result.message)
 
@@ -373,7 +446,11 @@ class LiftNode:
         status = self.axis.status()
         actual_limit = (self.cfg.velocity_raw(self.cfg.moving_max_rpm) if self.cfg.counts > 0 else None)
         base_permitted = self.base_permission(status)
-        status.update(session_id=self.session_id, simulate=self.simulate, motion_allowed=self.cfg.motion_enabled,
+        status.update(session_id=self.session_id, home_id=self.home_id,
+                      interrupted_home_id=self.interrupted_home_id,
+                      manual_input_recent=(self.last_manual_input is not None and
+                                           time.monotonic() - self.last_manual_input < .25),
+                      simulate=self.simulate, motion_allowed=self.cfg.motion_enabled,
                       parking_interlock=(self.parking.health_reason() if self.allow_moving else self.parking.reason()),
                       home_interlock=self.parking.reason(),
                       home_running_interlock=self.parking.home_running_reason(self.home_spike_grace),
@@ -387,6 +464,22 @@ class LiftNode:
                                                 and self.current_speed_cap() <= self.cfg.moving_max_rpm
                                                 and abs(status['velocity_raw']) > actual_limit))
         self.status_pub.publish(String(data=json.dumps(status, allow_nan=False)))
+        # 同机手柄只消费状态，订阅不能赋予控制权。时间戳用于排除服务前排队的旧帧。
+        if not status['connected'] or status['stop_latched'] or status['stopping']:
+            phase = 'blocked'
+        elif status['home_active']:
+            phase = 'home'
+        elif (status['enabled'] and status['drive_enabled'] and status['keyboard_confirmed']
+              and status['frame_confirmed'] and status['control_mode'] == 3
+              and not status['recovering'] and not status['upper_escape_phase']):
+            phase = 'manual'
+        elif not (status['enabled'] or status['drive_enabled'] or status['busy']):
+            phase = 'idle'
+        else:
+            phase = 'other'
+        self.manual_pub.publish(String(data='{} {} {} {:.6f} {}'.format(
+            self.session_id, phase, int(not status['home_interlock']), time.time(),
+            status['home_interlock'] or status['message'])))
         self.busy_pub.publish(Bool(data=status['busy']))
         self.base_permission_pub.publish(Bool(data=base_permitted))
         self.base_permit_pub.publish(UInt64(data=self.base_permit_id(status)))
@@ -436,14 +529,15 @@ class LiftNode:
             pass
 
 
-if __name__ == '__main__':
+def main():
     rospy.init_node('lift')
     node = None
     try:
         node = LiftNode()
+        record('session', session_id=node.session_id, simulate=node.simulate)
         node.run()
     except (CanError, OSError, LiftError, ValueError) as exc:
-        rospy.logfatal('Lift startup failed: %s', exc)
+        rospy.logfatal('Lift %s failed: %s', 'startup' if node is None else 'runtime', exc)
         raise SystemExit(1)
     finally:
         # 正常/可处理异常退出都走同一幂等清理;清理失败不覆盖原始异常.
@@ -451,4 +545,9 @@ if __name__ == '__main__':
             try:
                 node.shutdown()
             except Exception as cleanup_exc:
+                record('cleanup_failure', error=str(cleanup_exc))
                 rospy.logerr('Lift cleanup failed during exit: %s', cleanup_exc)
+
+
+if __name__ == '__main__':
+    run_traced(main)

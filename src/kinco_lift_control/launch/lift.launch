@@ -5,6 +5,7 @@
   <arg name="node_id" default="1"/>
   <arg name="config" default="$(find kinco_lift_control)/config/lift.yaml"/>
   <node pkg="kinco_lift_control" type="lift_node.py" name="lift"
+        launch-prefix="python3 $(find kinco_lift_control)/scripts/lift_watch.py"
         output="screen" respawn="false" required="true">
     <!-- 配置加载到节点私有命名空间;explain.yaml是说明文档,不要加载为参数. -->
     <rosparam command="load" file="$(arg config)"/>

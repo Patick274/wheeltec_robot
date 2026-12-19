@@ -274,7 +274,8 @@ class LiftController:
                     self.keyboard_confirmed = False
                     self.frame_confirmed = False
                     self.reference = None
-                    raise LiftError('Encoder coordinate jump detected; stop and confirm frame again.')
+                    raise LiftError('Encoder coordinate jump detected: {} -> {} in {:.3f}s, allowed {:.3f}mm.'
+                                    .format(self.feedback_position, self.position, elapsed, allowed_mm))
             self.feedback_position, self.feedback_time = self.position, feedback_now
             self.inputs = self.sdo.read(0x60FD)
             self.velocity = self.sdo.read(0x606C, signed=True)
@@ -302,11 +303,15 @@ class LiftController:
                 self._check_interlock()
                 if self.cfg.zones and self.frame_confirmed:
                     tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
-                    if (self.sdo.read(0x6410, sub=3) != self.cfg.counts or
+                    precision = self.sdo.read(0x6410, sub=3)
+                    if (precision != self.cfg.counts or
                             not self.cfg.zones.lower - tolerance <= self.position <= self.cfg.zones.upper + tolerance):
                         self.reference = None
                         self.frame_confirmed = self.keyboard_confirmed = False
-                        raise LiftError('Confirmed encoder frame/precision/limits changed; stop and verify calibration.')
+                        raise LiftError('Confirmed encoder frame/precision/limits changed: '
+                                        'position={} range={}..{} precision={}/{}'.format(
+                                            self.position, self.cfg.zones.lower, self.cfg.zones.upper,
+                                            precision, self.cfg.counts))
                     if all(self._limits()):
                         self.reference = None
                         self.frame_confirmed = self.keyboard_confirmed = False
@@ -335,8 +340,10 @@ class LiftController:
                 elif time.monotonic() - self.halt_started > 2:
                     raise LiftError('Position halt did not reach standstill within 2 seconds.')
             elif self.busy:
-                if self.armed and self.control_mode == 1 and \
-                        self.sdo.read(0x6061, size=1, signed=True) != 1:
+                if not self.armed or self.control_mode != 1 or self.target is None:
+                    raise LiftError('Inconsistent position task: armed={} mode={} target={}.'.format(
+                        self.armed, self.control_mode, self.target))
+                if self.sdo.read(0x6061, size=1, signed=True) != 1:
                     raise LiftError('Position operation lost profile position mode.')
                 self._refresh_position_speed()
                 delta_up = (self.target - self.position) * self.cfg.direction
@@ -441,6 +448,8 @@ class LiftController:
                 raise LiftReject('Stop/fault latch active; inspect cause and explicitly reset.')
             self._check_interlock()
             self.poll()
+            if abs(self.velocity) > self.cfg.velocity_raw(1) or self.word & 4:
+                raise LiftReject('Drive must be disabled and stationary before enabling.')
             self.took_control = True
             self._enable_drive(3 if keyboard else 1)
             self.armed = True
@@ -544,9 +553,9 @@ class LiftController:
             self.last_error = 'Recovery descending; confirm lower limit and standstill in /lift/status.'
 
     def home_to_lower_limit(self, cruise_rpm=100, approach_rpm=100):
-        """显式全程收回,复用正式节点监督;必须先人工确认保留帧并停键盘客户端.
+        """显式全程收回，使用已核验的本会话参考；到下限位后复核物理零点。
 
-        默认100rpm。提速需另行验收并显式传入;回执只表示启动,不清编码器或建零。
+        默认100rpm。回执只表示启动，不清编码器。
         """
         with self.lock:
             self.cfg.validate_motion()
@@ -576,8 +585,11 @@ class LiftController:
             if lower:
                 if abs(self.position - self.cfg.zones.lower) > tolerance:
                     raise LiftError('Lower switch does not match confirmed raw frame.')
+                self._record_checked_reference()
                 self.last_error = 'Already stationary at lower switch; no motion requested.'
                 return
+            if self.position <= self.cfg.zones.lower:
+                raise LiftReject('At/below configured lower count without lower switch; descent blocked.')
             distance = (self.position - self.cfg.zones.lower) * self.cfg.mm_rev / self.cfg.counts
             timeout = max(5, distance / (approach * self.cfg.mm_rev / 60) + 5)
             if timeout > 1800:
@@ -687,10 +699,18 @@ class LiftController:
         # 进程存活期间guard帧继续流动;撤防100C会让重新使能后的运动被判通信中断.
         self.armed = False
         self.recovering = self.busy = False
+        full_home = self.home_active
         self.home_active = False
         self.command_rpm = 0
         self.recover_velocity = 0
-        self.last_error = 'Recovery complete at lower limit; call reference_here to establish reference.'
+        if full_home:
+            self.poll()  # 撤使能后的最终位置和开关，不能沿用减速前缓存。
+            if self.word & 4 or self._limits() != (True, False) or abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftError('Lower limit/standstill/disable changed during final home verification.')
+            self._record_checked_reference()
+            self.last_error = 'Recovery complete at lower limit; physical reference verified.'
+        else:
+            self.last_error = 'Recovery complete at lower limit; call reference_here to establish reference.'
 
     def _check_escape_interlock(self):
         reason = self.recovery_interlock()
@@ -839,7 +859,10 @@ class LiftController:
         if self.cfg.zones:
             tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
             if abs(self.position - self.cfg.zones.lower) > tolerance:
-                raise LiftError('Lower position does not match configured raw frame; do not reuse old thresholds.')
+                raise LiftError('Lower position does not match configured raw frame: '
+                                'actual={} expected={} delta={} tolerance={:.0f} counts.'.format(
+                                    self.position, self.cfg.zones.lower,
+                                    self.position - self.cfg.zones.lower, tolerance))
         self.reference = self.position
         self.frame_confirmed = True
 
@@ -933,19 +956,22 @@ class LiftController:
                     raise LiftReject('Top-height target is outside inset normal travel.')
             self.move(extension_mm, self.cfg.max_rpm * self.cfg.mm_rev / 60)
 
-    def confirm_keyboard_coordinates(self):
-        """人工确认本会话计数框架:下限位物理对零,或悬空核验已重锚的标定帧.
-
-        不清零,不回原,不写2010/607D,也不把固定计数当作掉电有效参考.
-        悬空路径(2026-12-02):只恢复键盘会话,回家后仍需在下限位重新物理对零.
-        """
+    def confirm_keyboard_coordinates(self, resume=False):
+        """核验本会话计数框架。RB可复核本节点已拥有且停稳的手动轴。"""
         with self.lock:
             if not self.cfg.zones:
                 raise LiftReject('Keyboard configuration is disabled.')
-            if self.armed or self.busy or self.stopping or self.latched:
+            if self.stopping or self.latched or self.recovering or self.upper_escape_phase:
+                raise LiftReject('Stopping, latched or in recovery: ' + self.last_error)
+            if self.armed and not (resume and self.control_mode == 3 and self.keyboard_confirmed
+                                   and self.frame_confirmed and not self.command_rpm and not self.key_direction):
                 raise LiftReject('Confirm coordinates before enabling, while stationary and unlatched.')
             self._check_interlock()
             self.poll()
+            if self.busy or abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftReject('Wait for measured standstill before confirming coordinates.')
+            if not self.armed and self.word & 4:
+                raise LiftReject('Drive enabled outside this session; cannot acquire control.')
             lower, upper = self._limits()
             if lower and not upper:
                 self._record_checked_reference()
@@ -961,18 +987,20 @@ class LiftController:
         """
         if upper:
             raise LiftReject('Upper limit active; manual inspection required before resuming.')
-        if not self.frame_confirmed:
-            raise LiftReject('Mid-air confirm needs reference_from_frame first, or seat on the lower limit.')
+        if not self.frame_confirmed or self.reference is None:
+            raise LiftReject('No verified reference in this session, lower limit inactive; '
+                             'reference_from_frame cannot be inferred from raw counts.')
         if abs(self.velocity) > self.cfg.velocity_raw(1):
             raise LiftReject('Axis must be stationary before confirming coordinates.')
         if self.sdo.read(0x6410, sub=3) != self.cfg.counts:
             raise LiftError('Drive feedback precision differs from configured counts per revolution.')
         tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
-        if not (self.cfg.zones.lower + tolerance <= self.position
+        # 已有连续反馈的同一帧可以恢复下端内侧的手动控制。建新帧的边距不变，
+        # 仍由SpeedZones阻止向下越过内缩边界。上端未经复核，保留原边距。
+        if not (self.cfg.zones.lower < self.position
                 <= self.cfg.zones.upper - tolerance):
             raise LiftReject('Position outside commissioned raw frame; cannot resume mid-air.')
-        self.last_error = ('Mid-air keyboard session resumed on commissioned frame; '
-                           're-confirm physically at the lower limit when back.')
+        self.last_error = 'Mid-air keyboard session resumed on verified frame.'
 
     def operator_halt(self):
         """跨模式普通停车;位置模式用bit8暂停,不取消使能,也不恢复旧任务."""
@@ -1020,7 +1048,8 @@ class LiftController:
             self.key_time = None
             self.neutral_required = require_neutral
             self.slow_latched = False
-            if self.control_mode == 3:
+            # 失能后仍可能收到手柄补发的零。实测转速属于反馈，不能凭它创建定位任务。
+            if self.armed and self.control_mode == 3:
                 self.busy = abs(self.velocity) > self.cfg.velocity_raw(1) if self.cfg.counts else False
             if not self.latched:
                 self.last_error = reason
@@ -1126,9 +1155,9 @@ class LiftController:
         """
         with self.lock:
             self.poll()
-            if self.busy or self.stopping:
+            if self.busy or self.stopping or (self.cfg.counts and abs(self.velocity) > self.cfg.velocity_raw(1)):
                 raise LiftReject('Stop first, then confirm stationary before disabling.')
-            if self.word & 4 and not (self.armed or self.guard_active):
+            if self.word & 4 and not self.armed:
                 raise LiftReject('Drive enabled outside this session; disable not confirmed.')
             if self.armed or self.guard_active:
                 self._write(0x6040, 0x0006)
@@ -1168,8 +1197,11 @@ class LiftController:
         return dict(connected=self.connected and not self.sdo.poisoned,
                     startup_counts=self.startup_counts, drive_enabled=bool(self.word & 4),
                     velocity_rpm=(self.velocity * 1875 / (512 * self.cfg.counts) if self.cfg.counts else None),
-                    enabled=self.armed, busy=self.busy or self.stopping, stopping=self.stopping,
-                    referenced=self.reference is not None,
+                    enabled=self.armed, busy=self.busy or self.stopping or bool(
+                        not self.armed and self.cfg.counts and abs(self.velocity) > self.cfg.velocity_raw(1)),
+                    stopping=self.stopping,
+                    referenced=self.reference is not None, reference_counts=self.reference,
+                    home_active=self.home_active, home_interrupted=self.home_interrupted,
                     position_counts=self.position, position_mm=self._height(self.position),
                     target_mm=self.target_mm, velocity_raw=self.velocity,
                     statusword=self.word, digital_inputs=self.inputs,

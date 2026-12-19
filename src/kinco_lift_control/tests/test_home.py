@@ -260,6 +260,33 @@ class HomeNodeTests(unittest.TestCase):
         self.assertTrue(self.node.axis.recovering)
         self.assertTrue(self.node.axis.guard_active)
 
+    def test_rb_lb_lb_interrupt_reenable_and_full_home(self):
+        n = self.node
+        self.assertTrue(n.prepare_manual(None).success)
+        for interrupt in (True, False):
+            self.assertTrue(n.keyboard_stop(None).success)
+            self.assertTrue(n.enable_keyboard(wiring.Message(False)).success)
+            self.assertTrue(n.confirm_keyboard(None).success)
+            self.assertTrue(n.home_to_lower_limit(None).success)
+            n.publish()
+            self.assertIn(' home ', n.manual_pub.publish.call_args.args[0].data)
+            self.assertFalse(n.prepare_manual(None).success)
+            if interrupt:
+                self.assertTrue(n.interrupt_home(None).success)
+                self.assertEqual(n.home_id, n.interrupted_home_id)
+                self.assertTrue(n.prepare_manual(None).success)
+                self.assertTrue(self.bus.enabled)
+                self.assertEqual(n.axis.command_rpm, 0)
+            else:
+                self.assertNotEqual(n.home_id, n.interrupted_home_id)
+                self.bus.lower_counts += 100
+                self.bus.position = self.bus.lower_counts
+                n.axis.feedback_time -= 1
+                n.axis.poll()
+                self.assertFalse(self.bus.enabled)
+                self.assertEqual(n.axis.reference, self.bus.lower_counts)
+                self.assertEqual(n.axis.status()['position_mm'], 0)
+
     def test_rb_service_stops_home_disables_then_allows_enable(self):
         self.assertTrue(self.node.home_to_lower_limit(None).success)
         response = self.node.interrupt_home(None)

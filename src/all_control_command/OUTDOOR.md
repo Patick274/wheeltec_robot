@@ -101,6 +101,16 @@ rosrun usb_cam calibrate_fisheye.py --pairs "$RUN/pairs.yaml" --intrinsics "$RUN
 
 输出 `pairs.pose.yaml`。独立检查 `T_parent_optical` 的方向、实测距离、保留参照点投影和 `reprojection_px`，确认后才将 `mount_tf` 字符串传给 wheeltec_cam.launch。默认不发布安装 TF。若相机随升降杆运动，还需单独提供从底盘到活动安装件的动态变换。不能把相机固定在 map 上。
 
+## 2026-12-19 回位、重新使能与退出排查
+
+RB 在手柄回中时调用一次 `/lift/prepare_manual`。节点先核验控制权与停稳反馈，再用真实下限位或本次会话已有的可信参考核对坐标。若停稳的手动轴仍由本节点使能，会复核并复用当前使能。重复按键不会反复断开驱动。真实故障、外部使能、上限位、异常坐标或失联会明确拒绝。节点重启后若已经压住下限位且读数匹配，可自动建立参考。悬空且缺少独立参考时禁止自动重锚。
+
+第一次 LB 停止并失能升降。松开再按 LB，程序最多等 3 秒让手动零指令补发结束、底盘停稳。等待中推杆、扣扳机、RB 或断流会取消请求。RB 可中断手柄或独立客户端发起的全程收回。操纵件未回中时只停车，回中后再按 RB。查看 `/manual/joy_result` 的步骤和 `/lift/status` 的反馈。手柄同机订阅 `/lift/manual_state`，会话变更或超过 0.75 秒没有反馈会撤销旧授权。更新后需配套重建手柄程序。
+
+正式 `lift.launch` 增加 Linux 父进程记录退出状态。默认日志目录为 `~/.ros/log/phm_lift/`，设置了 `ROS_LOG_DIR` 时使用该目录下的 `phm_lift/`。使用服务账户的目录。将 `exit.jsonl` 中的 session、PID、Python 异常和 waitpid 原始状态与 roslaunch 日志对照。致命异常另看 `fault.log`。若整个进程组同时被强杀或主机掉电，记录可能不完整。
+
+采集后执行 `python3 src/turn_on_wheeltec_robot/scripts/field_check.py audit 试验目录/trial.bag --exit-log ~/.ros/log/phm_lift/exit.jsonl`。同目录的 `kernel.jsonl` 会自动读取。核对 `timeline` 中的按键、服务耗时、断流、USB/CAN、轴状态与进程事件。仅在 ROS 包时间与主机实时时钟一致时比较先后。缺失记录或无匹配不能排除硬件问题。
+
 ## 收回失败与LB断流排查补充
 
 quick_home.launch现为无参数一键入口，自动停车、等待新反馈停稳并失能后请求正式升降服务收回。只读检查使用独立quick_home_check.launch。服务接受后允许最多5秒等待启动帧，随后持续监督，避免旧空闲帧触发误停。

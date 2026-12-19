@@ -9,7 +9,7 @@
 #define ROS_WARN(...) ((void)0)
 #define ROS_INFO(...) ((void)0)
 namespace geometry_msgs { struct Twist { struct Vec { double x=0,y=0,z=0; } linear,angular; }; }
-namespace std_msgs { struct Int8 { int data; }; struct String {std::string data;}; }
+namespace std_msgs { struct Int8 { int data; }; struct String {using ConstPtr=std::shared_ptr<const String>; std::string data;}; }
 static std::string rejected, result;
 static std::vector<bool> enable_values;
 namespace std_srvs {
@@ -25,7 +25,7 @@ struct Time {
   double toSec() const {return t;}
   bool isZero() const {return t==0;}
 };
-using SteadyTime=Time;
+using SteadyTime=Time; using WallTime=Time;
 }
 namespace std_msgs { struct Time {ros::Time data{0};}; }
 static double keyboard_permit=-1;
@@ -39,6 +39,9 @@ struct Joy {
 };
 }
 static std::function<void(sensor_msgs::Joy::ConstPtr)> send;
+static std::function<void(std_msgs::String::ConstPtr)> state;
+static std::string session="s1", phase="idle";
+static bool parked=true, feedback=true;
 static std::function<void()> tick;
 static std::vector<std::string> calls;
 static int direction=0;
@@ -56,6 +59,11 @@ struct ServiceClient {
   std::string name;
   bool call(std_srvs::Trigger& srv){
     calls.push_back(name); srv.response.success=name!=rejected;
+    if(srv.response.success){
+      if(name=="/lift/prepare_manual") phase="manual";
+      if(name=="/lift/home_to_lower_limit") phase="home";
+      if(name=="/lift/interrupt_home" || name=="/lift/enable_keyboard") phase="idle";
+    }
     srv.response.message=srv.response.success?"ok":"denied"; return true;
   }
   bool call(std_srvs::SetBool& srv){
@@ -77,6 +85,9 @@ struct NodeHandle {
   template<class T,class F,class N> Subscriber subscribe(const char*,int,F fn,N* node){
     send=[=](sensor_msgs::Joy::ConstPtr msg){(node->*fn)(msg);}; return {};
   }
+  template<class T,class F,class N> Subscriber subscribe(std::string,int,F fn,N* node){
+    state=[=](std_msgs::String::ConstPtr msg){(node->*fn)(msg);}; return {};
+  }
   template<class F,class N> Timer createTimer(Duration,F fn,N* node){
     tick=[=](){(node->*fn)(TimerEvent());}; return {};
   }
@@ -97,10 +108,13 @@ int main(int argc,char** argv) {
   const std::string name=argv[1];
   sensor_msgs::Joy msg;
   auto frame=[&](){
+    if(feedback) state(std::make_shared<std_msgs::String>(std_msgs::String{
+        session+" "+phase+(parked?" 1 ":" 0 ")+std::to_string(clock_s)}));
     msg.header.stamp=ros::Time::now();
     send(std::make_shared<sensor_msgs::Joy>(msg));
     tick();
   };
+  const std::string RB="/lift/prepare_manual";
   const std::string CONFIRM="/lift/confirm_keyboard_coordinates";
   const std::string ENABLE="/lift/enable_keyboard";
   const std::string STOP="/lift/keyboard_stop";
@@ -152,30 +166,56 @@ int main(int argc,char** argv) {
   }
   if(name=="conflicting"){
     msg.buttons[5]=msg.buttons[4]=1; frame();
-    return std::find(enable_values.begin(),enable_values.end(),true)!=enable_values.end();
+    return std::count(calls.begin(),calls.end(),RB)!=0;
   }
   if(name=="edge"){
     msg.buttons[5]=1; frame(); frame(); frame();
     msg.buttons[5]=0; frame(); msg.buttons[5]=1; frame();
-    std::vector<std::string> want={CONFIRM,ENABLE,CONFIRM,ENABLE};
+    std::vector<std::string> want={RB,RB};
     return calls!=want;
   }
   if(name=="unused_buttons"){
     msg.buttons[0]=msg.buttons[1]=msg.buttons[3]=1; frame();
     if(!calls.empty()) return 1;
     msg.buttons[5]=1; frame();
-    return calls!=std::vector<std::string>{CONFIRM,ENABLE};
+    return calls!=std::vector<std::string>{RB};
   }
   auto settle=[&](){for(int i=0;i<12;++i){clock_s+=.05; frame();}};
   const std::string HOME="/lift/home_to_lower_limit";
   auto press=[&](int key){msg.buttons[key]=1; frame(); msg.buttons[key]=0; frame();};
+  if(name=="lb_fast" || name=="lb_cancel" || name=="lb_wait_loss"){
+    press(5); press(4); parked=false; press(4);
+    settle();
+    if(std::count(calls.begin(),calls.end(),HOME)) return 1;
+    if(name=="lb_cancel") press(5);
+    if(name=="lb_wait_loss"){clock_s+=.55; tick();}
+    parked=true; settle();
+    return std::count(calls.begin(),calls.end(),HOME)!=(name=="lb_fast" ? 1 : 0);
+  }
+  if(name=="session" || name=="feedback_lost" || name=="external_home"){
+    press(5); msg.axes[1]=1; msg.axes[5]=-1; frame();
+    if(name=="session") session="s2";
+    if(name=="feedback_lost"){feedback=false; settle(); settle();}
+    if(name=="external_home"){phase="home"; direction=0;} // 检查本帧没有再发旧方向
+    frame();
+    if(speed || direction) return 1;
+    feedback=true; msg.axes[1]=msg.axes[5]=0; frame(); press(5);
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    return speed<=0 || direction!=1;
+  }
+  if(name=="home_done"){
+    press(5); press(4); settle(); press(4);
+    if(phase!="home") return 1;
+    clock_s+=.05; phase="idle"; frame(); calls.clear(); press(5);
+    return calls!=std::vector<std::string>{RB};
+  }
   if(name=="confirm_rejected"){
-    rejected=CONFIRM; press(5); msg.axes[5]=-1; frame();
-    return calls!=std::vector<std::string>{CONFIRM} || direction || result.find("denied")==std::string::npos;
+    rejected=RB; press(5); msg.axes[5]=-1; frame();
+    return calls!=std::vector<std::string>{RB} || direction || result.find("denied")==std::string::npos;
   }
   if(name=="lb_result"){
     press(5); rejected=ENABLE; press(4);
-    if(enable_values!=std::vector<bool>{true,false} || result.find("denied")==std::string::npos ||
+    if(enable_values!=std::vector<bool>{false} || result.find("denied")==std::string::npos ||
        result.find("unconfirmed")==std::string::npos) return 1;
     msg.axes[5]=-1; frame(); if(direction) return 2;
     msg.axes[5]=0; frame(); rejected.clear(); press(4); press(5);
@@ -196,7 +236,7 @@ int main(int argc,char** argv) {
     return direction!=1;
   }
   if(name=="rb_retry"){
-    press(5); rejected=CONFIRM; press(5);
+    press(5); rejected=RB; press(5);
     msg.axes[1]=1; msg.axes[5]=-1; frame();
     return speed!=0 || direction!=0;
   }
@@ -220,7 +260,7 @@ int main(int argc,char** argv) {
     press(4);
     const int homes=std::count(calls.begin(),calls.end(),HOME);
     if(name=="home_held" || name=="lb_disable_rejected" || name=="lb_confirm_rejected") return homes!=0;
-    if(std::count(calls.begin(),calls.end(),CONFIRM)<2) return 6;
+    if(std::count(calls.begin(),calls.end(),CONFIRM)!=1) return 6;
     if(homes!=1) return 1;
     if(name=="home_lost"){
       clock_s+=.6; tick(); tick();
@@ -249,7 +289,7 @@ int main(int argc,char** argv) {
         msg.axes[1]=1; msg.axes[5]=-1; frame();
         return calls.size()!=1 || speed || direction;
       }
-      if(calls!=std::vector<std::string>{"/lift/interrupt_home",CONFIRM,ENABLE}) return 4;
+      if(calls!=std::vector<std::string>{"/lift/interrupt_home",RB}) return 4;
       msg.axes[1]=1; msg.axes[5]=-1; frame();
       return speed<=0 || direction!=1;
     }
@@ -301,7 +341,7 @@ int main(int argc,char** argv) {
   else if(name=="disable"){
     msg.buttons[4]=1; frame();                 // LB: 停止+失能
     if(direction!=0 || speed!=0) return 1;
-    std::vector<std::string> want={CONFIRM,ENABLE,STOP,ENABLE};
+    std::vector<std::string> want={RB,STOP,ENABLE};
     if(calls!=want) return 2;
     msg.buttons[4]=0; frame();
     msg.axes[5]=-1; frame();                   // 失能后扳机无效(且扳机未松,保持释放要求)
@@ -320,7 +360,9 @@ int main(int argc,char** argv) {
     return direction!=1;
   }
   else if(name=="neutral") {
-    clock_s+=1; tick(); msg.axes[1]=msg.axes[5]=0; frame();
+    clock_s+=1;
+    state(std::make_shared<std_msgs::String>(std_msgs::String{"s1 manual 1 "+std::to_string(clock_s)}));
+    tick(); msg.axes[1]=msg.axes[5]=0; frame();
     msg.axes[1]=1; msg.axes[5]=-1; frame();
     return speed<=0 || direction!=1;
   }

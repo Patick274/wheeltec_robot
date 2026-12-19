@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 TOPICS = ('/joy', '/manual/keyboard_permit', '/manual/joy_result', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
           '/cmd_vel_planned', '/cmd_vel_nav', '/cmd_vel_nav_checked', '/cmd_vel',
-          '/lift/status', '/lift/keyboard_command', '/lift/base_motion_permit',
+          '/lift/status', '/lift/manual_state', '/lift/keyboard_command', '/lift/base_motion_permit',
           '/outdoor_guard/state', '/move_base/status', '/move_base/cancel',
           '/tf', '/tf_static', '/usb_cam/camera_info')
 
@@ -70,10 +70,46 @@ def stop_window(samples, event):
     return None
 
 
+def merge_evidence(report, kernel_file, exit_file=None):
+    """按主机实时时钟对齐。缺采集或仿真时间不匹配时不作因果推断。"""
+    start, end = report['start_unix_s'], report['end_unix_s']
+    report['evidence'] = {}
+    for source, path in (('kernel', kernel_file), ('lift_exit', exit_file)):
+        if path is None or start is None:
+            continue
+        matched = invalid = 0
+        try:
+            with path.open(encoding='utf8', errors='replace') as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if source == 'kernel':
+                            stamp = int(row['__REALTIME_TIMESTAMP']) / 1e6
+                            detail = str(row['MESSAGE'])
+                            if not any(k in detail.lower() for k in
+                                       ('usb', 'xpad', 'kvaser', 'urb', 'can0', 'bus-off')):
+                                continue
+                        else:
+                            stamp = float(row['unix_s'])
+                            detail = {k: row[k] for k in ('event', 'pid', 'child', 'wstatus', 'signal',
+                                                          'code', 'exception', 'session_id') if k in row}
+                        if start <= stamp <= end:
+                            report['timeline'].append((stamp-start, source, detail))
+                            matched += 1
+                    except (ValueError, TypeError, KeyError, OverflowError):
+                        invalid += 1
+            report['evidence'][source] = dict(matched=matched, invalid=invalid)
+        except OSError as exc:
+            report['evidence'][source] = dict(unavailable=str(exc))
+    report['timeline'].sort(key=lambda row: row[0])
+
+
 def summarize(records, event_offset):
     stats, last, stamps = {}, {}, {}
     odom, commands, states, joy_results = [], [], [], []
     lift_sessions = []
+    timeline = []
+    buttons, previous_state = None, None
     start, end, previous, distance = None, None, None, 0.
     for topic, msg, t in records:
         if start is None:
@@ -82,7 +118,10 @@ def summarize(records, event_offset):
         row = stats.setdefault(topic, dict(count=0, max_gap_s=0., nonadvancing_stamp=0,
                                            start_gap_s=t-start, stamp_outside_200ms=0))
         row['count'] += 1
-        row['max_gap_s'] = max(row['max_gap_s'], t-last.get(topic, t))
+        gap = t-last.get(topic, t)
+        row['max_gap_s'] = max(row['max_gap_s'], gap)
+        if topic in ('/joy', '/lift/status') and gap > (.5 if topic == '/joy' else .75):
+            timeline.append((t-start, topic + '_gap_s', gap))
         last[topic] = t
         if hasattr(msg, 'header'):
             stamp = msg.header.stamp.to_sec()
@@ -91,7 +130,19 @@ def summarize(records, event_offset):
             if not 0 <= t-stamp <= .2:
                 row['stamp_outside_200ms'] += 1
             stamps[topic] = stamp
-        if topic == '/odom':
+        if topic == '/joy':
+            values = getattr(msg, 'buttons', ())
+            if len(values) < 6 or msg.header.stamp.to_sec() == 0:
+                timeline.append((t-start, 'joy_invalid_or_lost', None))
+                buttons = None
+            else:
+                current = tuple(values[4:6])
+                if buttons is not None:
+                    for i, name in enumerate(('LB', 'RB')):
+                        if buttons[i] != current[i]:
+                            timeline.append((t-start, name, 'down' if current[i] else 'up'))
+                buttons = current
+        elif topic == '/odom':
             p, v = msg.pose.pose.position, msg.twist.twist
             if previous is not None:
                 distance += math.hypot(p.x-previous[0], p.y-previous[1])
@@ -105,12 +156,23 @@ def summarize(records, event_offset):
             commands.append((t, msg.linear.x == msg.linear.y == msg.angular.z == 0))
         elif topic == '/manual/joy_result':
             joy_results.append((t-start, msg.data))
+            timeline.append((t-start, 'joy_result', msg.data))
         elif topic == '/lift/status':
             try:
                 status = json.loads(msg.data)
             except (TypeError, ValueError):
                 status = None
-            if not isinstance(status, dict) or status.get('connected') is not True:
+            if not isinstance(status, dict):
+                timeline.append((t-start, 'invalid_lift_status', None))
+                continue
+            state = {k: status.get(k) for k in ('session_id', 'connected', 'drive_enabled',
+                     'frame_confirmed', 'reference_counts', 'lower_limit', 'upper_limit',
+                     'stop_latched', 'recovering', 'error_status', 'error_status2')}
+            if state != previous_state:
+                timeline.append((t-start, 'lift', dict(state, counts=status.get('position_counts'),
+                                                       rpm=status.get('velocity_rpm'), message=status.get('message'))))
+                previous_state = state
+            if status.get('connected') is not True:
                 continue
             position = status.get('position_counts')
             if type(position) is not int:
@@ -136,6 +198,7 @@ def summarize(records, event_offset):
     restart = None if delay is None else next(
         (t-event for t,zero in commands if t-event >= delay and not zero), None)
     return dict(topics=stats, guard=states, joy_results=joy_results, lift_sessions=lift_sessions,
+                start_unix_s=start, end_unix_s=end, timeline=timeline,
                 event_offset_s=event_offset,
                 first_zero_delay_s=delay, nonzero_after_zero_delay_s=restart,
                 stop=stop, missing=[t for t in TOPICS if t not in stats],
@@ -152,6 +215,7 @@ def main():
     rec.add_argument('--kernel', action='store_true', help='also collect read-only kernel journal for USB/CAN diagnosis')
     audit = sub.add_parser('audit')
     audit.add_argument('bag', type=Path)
+    audit.add_argument('--exit-log', type=Path, help='path to phm_lift/exit.jsonl on the same host clock')
     audit.add_argument('--event', type=float, help='seconds from first monitored record')
     args = p.parse_args()
     if args.mode == 'record':
@@ -171,7 +235,8 @@ def main():
         with rosbag.Bag(str(args.bag), 'r') as bag:
             report = summarize(((topic,msg,t.to_sec()) for topic,msg,t in
                                 bag.read_messages(topics=list(TOPICS))), args.event)
-        print(json.dumps(report, indent=2, allow_nan=False))
+        merge_evidence(report, args.bag.parent/'kernel.jsonl', args.exit_log)
+        print(json.dumps(report, indent=2, allow_nan=False, ensure_ascii=False))
 
 
 if __name__ == '__main__':

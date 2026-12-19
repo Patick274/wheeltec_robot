@@ -10,6 +10,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
 class StopReport(unittest.TestCase):
+    def test_align_lb_usb_loss_can_and_exit_without_inferring_cause(self):
+        from field_check import summarize, merge_evidence
+        def joy(t, lb):
+            return NS(header=NS(stamp=NS(to_sec=lambda: t)), buttons=[0]*4+[lb, 0])
+        report = summarize([('/joy', joy(10, 0), 10.),
+                            ('/joy', joy(10.1, 1), 10.1),
+                            ('/manual/joy_result', NS(data='service_begin keyboard_stop'), 10.12),
+                            ('/joy', joy(0, 0), 10.3),
+                            ('/lift/status', NS(data='{"connected":false,"message":"CAN invalid"}'), 10.4),
+                            ('/joy', joy(11, 0), 11.)], None)
+        with tempfile.TemporaryDirectory() as folder:
+            kernel, trace = Path(folder)/'kernel.jsonl', Path(folder)/'exit.jsonl'
+            kernel.write_text('bad\n' + '\n'.join(json.dumps(dict(__REALTIME_TIMESTAMP=t, MESSAGE=m))
+                              for t, m in [(10150000, 'usb disconnect'), (10350000, 'Tx URB aborted'),
+                                           (30000000, 'xpad'), (10170000, 'other')]))
+            trace.write_text('{"event":"waitpid","unix_s":10.6,"code":1}')
+            merge_evidence(report, kernel, trace)
+        self.assertEqual([row[1] for row in report['timeline']],
+                         ['LB', 'joy_result', 'kernel', 'joy_invalid_or_lost', 'kernel',
+                          'lift', 'lift_exit', '/joy_gap_s'])
+        self.assertEqual(report['evidence']['kernel'], dict(matched=2, invalid=1))
+        self.assertFalse(report['timeline'][5][2]['connected'])
+
     def test_kernel_collection_closes_on_record_failure(self):
         from field_check import kernel_record
         proc = Mock()

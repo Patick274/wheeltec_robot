@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,7 @@
 //
 // 发布/服务接口与 combined_keyboard.py 完全一致:
 //   底盘 -> /cmd_vel_teleop (Twist, 经twist_mux仲裁)
-//   升降 -> /lift/keyboard_command (Int8 心跳) + 6个服务
+//   升降 -> /lift/keyboard_command (Int8 心跳)，/lift/manual_state 反馈
 //   升降安全门禁(使能/确认/模式/锁存)由 lift_node 后端强制裁决,
 //   本节点不复制判断, 只发命令; 被拒原因看 lift_node 日志.
 //
@@ -79,6 +80,7 @@ public:
     base_pub_ = nh_.advertise<geometry_msgs::Twist>("cmd_vel", 1);
     lift_pub_ = nh_.advertise<std_msgs::Int8>(lift_ns_ + "/keyboard_command", 1);
     confirm_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/confirm_keyboard_coordinates");
+    prepare_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/prepare_manual");
     enable_cli_  = nh_.serviceClient<std_srvs::SetBool>(lift_ns_ + "/enable_keyboard");
     result_pub_ = nh_.advertise<std_msgs::String>("/manual/joy_result", 10);
     halt_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/keyboard_stop");
@@ -88,6 +90,7 @@ public:
     keyboard_permit_ = nh_.advertise<std_msgs::Time>("/manual/keyboard_permit", 1);
     last_frame_ = ros::SteadyTime::now().toSec();
     joy_sub_ = nh_.subscribe<sensor_msgs::Joy>("joy", 1, &WheeltecJoy::joyCallback, this);
+    state_sub_ = nh_.subscribe<std_msgs::String>(lift_ns_ + "/manual_state", 1, &WheeltecJoy::stateCallback, this);
     timer_ = nh_.createWallTimer(ros::WallDuration(0.05), &WheeltecJoy::timerCallback, this);
   }
 
@@ -103,6 +106,7 @@ private:
 
   void invalidate()
   {
+    pending_home_ = false;
     base_active_ = false;
     lift_dir_ = 0;
     lb_ready_ = false;
@@ -113,6 +117,70 @@ private:
       armed_ = lift_armed_ = false;
       home_requested_ = false;
       callTrigger(stop_cli_, "stop_home_on_signal_loss");
+    }
+  }
+
+  void stateCallback(const std_msgs::String::ConstPtr& msg)
+  {
+    std::istringstream in(msg->data);
+    std::string session, phase;
+    double stamp;
+    int parked;
+    if (!(in >> session >> phase >> parked >> stamp) || !std::isfinite(stamp)) return;
+    const double age = ros::WallTime::now().toSec() - stamp;
+    if (age < -0.01 || age > .75 || stamp < feedback_after_) return;
+    feedback_at_ = ros::SteadyTime::now().toSec() - std::max(0., age);
+    parked_ = parked == 1;
+    std::getline(in, feedback_reason_);
+    const bool restart = !session_.empty() && session_ != session;
+    session_ = session;
+    external_home_ = phase == "home" && !home_requested_;
+    if (restart || phase == "blocked" || phase == "other" || external_home_ ||
+        (home_requested_ && phase != "home") || (lift_armed_ && phase != "manual"))
+    {
+      const bool changed = restart || armed_ || lift_armed_ || home_requested_ || pending_home_ || lb_ready_;
+      armed_ = lift_armed_ = home_requested_ = pending_home_ = lb_ready_ = false;
+      base_active_ = false;
+      // 受监督回位时发手动零会触发停机锁存；其余路径补发停车。
+      if (phase == "home" || phase == "other")
+      {
+        lift_was_active_ = false;
+        neutral_until_ = 0;
+      }
+      lift_dir_ = 0;
+      if (changed)
+      {
+        need_neutral_ = true;
+        publishCommands();
+        report("lift_feedback", phase == "idle" && !restart,
+               (restart ? "session changed " : "manual control released ") + session + " " + phase + feedback_reason_);
+      }
+    }
+  }
+
+  void tryHome(double now)
+  {
+    if (now >= home_deadline_)
+    {
+      pending_home_ = false;
+      report("home", false, "Waiting for fresh parked feedback timed out:" + feedback_reason_);
+      return;
+    }
+    if (now < neutral_until_ || !parked_ || now - feedback_at_ > .75) return;
+    pending_home_ = false;
+    neutral_until_ = 0;
+    lift_was_active_ = false;
+    if (!callTrigger(confirm_cli_, "confirm_keyboard_coordinates")) return;
+    if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
+    {
+      report("home", false, "Stale joy input after coordinate check; descent cancelled");
+      return;
+    }
+    home_requested_ = callTrigger(home_cli_, "home_to_lower_limit");
+    if (home_requested_)
+    {
+      lb_ready_ = false;
+      feedback_after_ = ros::WallTime::now().toSec();
     }
   }
 
@@ -195,13 +263,31 @@ private:
     const bool disable = joy->buttons[btn_lift_disable_];
     const bool enable = joy->buttons[btn_lift_enable_];
     const bool off_center = lin_key != 0 || ang_key != 0 || rt || lt;
+    const bool rb_edge = enable && !prev_buttons_[btn_lift_enable_];
+    if (pending_home_)
+    {
+      base_active_ = false;
+      lift_dir_ = 0;
+      if (enable || off_center)
+      {
+        pending_home_ = false;
+        report("home", false, "Preparation cancelled by operator");
+        if (!enable || off_center) need_neutral_ = true;
+      }
+      else
+      {
+        prev_buttons_ = joy->buttons;
+        tryHome(now);
+        return;
+      }
+    }
     if (disable || lift_needs_release_)
     {
       lift_needs_release_ = disable || rt || lt;
       lift_dir_ = 0;
     }
     // RB 总可中断回位。中断时先零速，回中后才允许重新使能。
-    if (enable && !prev_buttons_[btn_lift_enable_] && home_requested_)
+    if (rb_edge && (home_requested_ || external_home_))
     {
       base_active_ = false;
       lift_dir_ = 0;
@@ -210,7 +296,7 @@ private:
       lb_ready_ = false;
       if (callTrigger(interrupt_cli_, "interrupt_home"))
       {
-        home_requested_ = false;
+        home_requested_ = external_home_ = false;
         if (!disable && !off_center)
           callConfirmEnable();
         else
@@ -220,12 +306,22 @@ private:
       prev_buttons_ = joy->buttons;
       return;
     }
+    if (external_home_)
+    {
+      base_active_ = false;
+      lift_dir_ = 0;
+      prev_buttons_ = joy->buttons;
+      return;
+    }
     if (disable) base_active_ = false;  // 按下LB当帧停车，但首次LB不解除底盘武装。
+    if (rb_edge && !need_neutral_ && (disable || lift_needs_release_))
+      report("RB", false, "Release LB and both triggers before enabling");
     if (need_neutral_ || disable || lift_needs_release_)
     {
       const bool was_neutral = !need_neutral_ && now >= handover_until_;
       if (need_neutral_)
       {
+        if (rb_edge) report("RB", false, "Input recovery: release RB, sticks and triggers before retry");
         need_neutral_ = now < handover_until_ || off_center || lift_needs_release_ || enable || disable;
         base_active_ = false;
         lift_dir_ = 0;
@@ -239,17 +335,12 @@ private:
         {
           if (!was_neutral || off_center || enable)
             report("home", false, "Release sticks and triggers; do not press RB with second LB");
-          else if (now < neutral_until_)
-            report("home", false, "Stop still settling; wait and press LB again");
           else
           {
-            // 收回不再补发零方向，避免取消刚启动的受监督任务。
-            neutral_until_ = 0;
-            lift_was_active_ = false;
-            // LB回位也包含原Y的坐标确认，失败不启动下降。
-            if (callTrigger(confirm_cli_, "confirm_keyboard_coordinates"))
-              home_requested_ = callTrigger(home_cli_, "home_to_lower_limit");
-            if (home_requested_) lb_ready_ = false;
+            pending_home_ = true;
+            home_deadline_ = now + 3;
+            report("home", true, "Preparing; waiting for neutral and parked feedback");
+            tryHome(now);
           }
         }
         else if (!home_requested_)
@@ -271,11 +362,12 @@ private:
       return;
     }
     // 只有RB上升沿执行确认和使能。A/B/X/Y及十字键没有控制动作。
-    if (enable && !prev_buttons_[btn_lift_enable_])
+    if (rb_edge)
     {
       if (off_center)
       {
         lift_needs_release_ = true;
+        report("RB", false, "Release sticks and triggers before enabling");
         lift_dir_ = 0;
         publishCommands();
       }
@@ -287,7 +379,14 @@ private:
   void timerCallback(const ros::WallTimerEvent&)
   {
     const double now = ros::SteadyTime::now().toSec();
-    publishKeyboardPermit(now - last_frame_ > joy_timeout_ && now >= neutral_until_
+    if ((armed_ || lift_armed_ || home_requested_ || pending_home_ || lb_ready_) &&
+        now - feedback_at_ > .75)
+    {
+      armed_ = lift_armed_ = false;
+      invalidate();
+      report("lift_feedback", false, "No fresh /lift/manual_state; session=" + session_);
+    }
+    publishKeyboardPermit(!external_home_ && !home_requested_ && !pending_home_ && now - last_frame_ > joy_timeout_ && now >= neutral_until_
                           && !base_active_ && !lift_dir_ && !lift_was_active_);
     // 此处只能检测 /joy 断流，不能识别接收器仍在重发旧状态的无线掉线。
     if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
@@ -334,8 +433,8 @@ private:
   {
     std_srvs::Trigger srv;
     const double began = serviceBegin(name);
-    if (!cli.call(srv)) return report(name, false, "service unavailable");
-    return report(name, srv.response.success, srv.response.message +
+    const bool received = cli.call(srv);
+    return report(name, received && srv.response.success, (received ? srv.response.message : "service unavailable") +
                   " service_s=" + std::to_string(ros::SteadyTime::now().toSec() - began));
   }
 
@@ -352,10 +451,20 @@ private:
     // 重启后没有参考时，不能通过 RB 把来源不明的当前位置当成可信坐标。
     armed_ = lift_armed_ = false;
     lb_ready_ = false;
-    if (!callTrigger(confirm_cli_, "confirm_keyboard_coordinates")) return;
-    armed_ = lift_armed_ = setEnabled(true);
+    if (ros::SteadyTime::now().toSec() - feedback_at_ > .75)
+    {
+      report("RB", false, "No fresh /lift/manual_state; check lift node session " + session_);
+      return;
+    }
+    if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
+    {
+      report("RB", false, "Input expired during stop; return to neutral and retry");
+      return;
+    }
+    armed_ = lift_armed_ = callTrigger(prepare_cli_, "prepare_manual");
     if (armed_)
     {
+      feedback_after_ = ros::WallTime::now().toSec();
       neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
       std_msgs::Int8 neutral;
       neutral.data = 0;
@@ -380,12 +489,15 @@ private:
   }
 
   ros::NodeHandle nh_;
-  ros::Subscriber joy_sub_;
+  ros::Subscriber joy_sub_, state_sub_;
+  std::string session_, feedback_reason_;
+  double feedback_at_ = -1, feedback_after_ = 0, home_deadline_ = 0;
+  bool parked_ = false, pending_home_ = false, external_home_ = false;
   ros::Publisher base_pub_, lift_pub_, keyboard_permit_, result_pub_;
   bool granting_keyboard_ = false;
   std::string link_state_;
   double last_frame_ = 0, handover_until_ = 0;
-  ros::ServiceClient confirm_cli_, enable_cli_, halt_cli_, home_cli_, interrupt_cli_, stop_cli_;
+  ros::ServiceClient confirm_cli_, prepare_cli_, enable_cli_, halt_cli_, home_cli_, interrupt_cli_, stop_cli_;
   ros::WallTimer timer_;
 
   int axis_linear_, axis_angular_, axis_scale_lin_, axis_scale_ang_;

@@ -114,6 +114,100 @@ class NodeWiringTests(unittest.TestCase):
         self.assertEqual(self.node.axis.command_rpm, 0)
         self.assertTrue(self.node.axis.armed)
 
+    def test_rb_move_lb_rb_inside_lower_tolerance_preserves_directional_stop(self):
+        n = self.node
+        a = n.axis
+        bus = a.sdo.transport
+        self.assertTrue(n.prepare_manual(None).success)
+        n.keyboard_cb(Message(0))
+        n.keyboard_cb(Message(1))
+        self.assertGreater(a.command_rpm, 0)
+        bus.position = a.cfg.zones.lower + 9000
+        self.assertTrue(n.keyboard_stop(None).success)
+        self.assertTrue(n.enable_keyboard(Message(False)).success)
+        self.assertFalse(bus.enabled)
+        self.assertFalse(a._limits()[0])
+        reply = n.prepare_manual(None)
+        self.assertTrue(reply.success, reply.message)
+        self.assertTrue(bus.enabled)
+        self.assertEqual(a.reference, a.cfg.zones.lower)
+        n.keyboard_cb(Message(0))
+        n.keyboard_cb(Message(-1))
+        self.assertEqual(a.command_rpm, 0)
+        n.keyboard_cb(Message(0))
+        n.keyboard_cb(Message(1))
+        self.assertGreater(a.command_rpm, 0)
+
+    def test_rb_retry_after_failed_disable_never_cycles_drive(self):
+        n = self.node
+        a = self._stopping_keyboard()
+        with patch.object(a, 'disable', side_effect=load_script('lift_node').LiftReject('refused')):
+            self.assertFalse(n.enable_keyboard(Message(False)).success)
+        self.assertTrue(a.armed)
+        with patch.object(a, '_enable_drive') as enable, patch.object(a, 'disable') as disable:
+            for _ in range(2):
+                reply = n.prepare_manual(None)
+                self.assertTrue(reply.success, reply.message)
+                self.assertTrue(a.armed and a.word & 4)
+                self.assertEqual(a.command_rpm, 0)
+            enable.assert_not_called()
+            disable.assert_not_called()
+        n.publish()
+        self.assertIn(n.session_id + ' manual 1 ', n.manual_pub.publish.call_args.args[0].data)
+
+    def test_lb_trailing_zero_with_nonzero_feedback_does_not_create_position_task(self):
+        n = self.node
+        a = self._stopping_keyboard()
+        self.assertTrue(n.enable_keyboard(Message(False)).success)
+        original = a.sdo.read
+        with patch.object(a.sdo, 'read', side_effect=lambda index, *args, **kw:
+                          a.cfg.velocity_raw(2) if index == 0x606C else original(index, *args, **kw)):
+            a.poll()
+            n.keyboard_cb(Message(0))
+            self.assertFalse(a.armed or a.busy)
+            self.assertIsNone(a.target)
+            self.assertTrue(a.poll()['busy'])  # 对外仍明确反馈未停稳。
+            self.assertFalse(n.enable_keyboard(Message(False)).success)
+        self.assertFalse(a.poll()['busy'])
+        self.assertTrue(n.prepare_manual(None).success)
+
+    def test_invalid_position_task_locks_instead_of_uncaught_typeerror(self):
+        n = self.node
+        n.axis.busy = True
+        self.assertIsNone(n.axis.target)
+        self.ros.is_shutdown = Mock(side_effect=[False, True])
+        n.run()
+        self.assertTrue(n.axis.latched)
+        self.assertIn('Inconsistent position task', n.axis.last_error)
+
+    def test_rb_rejects_unknown_midair_and_restarts_at_verified_lower(self):
+        n = self.node
+        bus = n.axis.sdo.transport
+        bus.position += 9000
+        reply = n.prepare_manual(None)
+        self.assertFalse(reply.success)
+        for token in ('核验', 'counts=', 'lower limit', 'session=', 'SW='):
+            self.assertIn(token, reply.message)
+        self.assertFalse(bus.enabled)
+        bus.position = bus.lower_counts
+        self.assertTrue(n.prepare_manual(None).success)
+
+    def test_rb_rejects_unowned_enable_fault_and_mismatched_switch(self):
+        n = self.node
+        bus = n.axis.sdo.transport
+        bus.od[(0x6041, 0)][2] = 0x37
+        self.assertIn('outside this session', n.prepare_manual(None).message)
+        bus.od[(0x6041, 0)][2] = 0x31
+        bus.lower_counts += 60000
+        bus.position = bus.lower_counts
+        self.assertIn('delta=60000', n.prepare_manual(None).message)
+        bus.od[(0x2601, 0)][2] = 4
+        reply = n.prepare_manual(None)
+        self.assertFalse(reply.success)
+        self.assertIn('0x0004', reply.message)
+        self.assertEqual(bus.od[(0x2601, 0)][2], 4)
+        self.assertFalse(bus.enabled)
+
     def _stopping_keyboard(self):
         self.assertTrue(self.node.confirm_keyboard(None).success)
         self.assertTrue(self.node.enable_keyboard(Message(True)).success)

@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.0.2)
 project(wheeltec_joy)
+find_package(Threads REQUIRED)
 
 ## Compile as C++11, supported in ROS Kinetic and newer
 # add_compile_options(-std=c++11)
@@ -127,7 +128,7 @@ add_executable( joycontrol src/control.cpp)
 
 add_dependencies( joycontrol  ${${PROJECT_NAME}_EXPORTED_TARGETS}${catkin_EXPORTED_TARGETS})
 
-target_link_libraries(joycontrol ${catkin_LIBRARIES})
+target_link_libraries(joycontrol ${catkin_LIBRARIES} ${CMAKE_THREAD_LIBS_INIT})
 
 add_executable(joy_node src/joy_node.cpp)
 target_link_libraries(joy_node ${catkin_LIBRARIES})

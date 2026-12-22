@@ -36,6 +36,7 @@ class HomeClient:
             self.halt = rospy.ServiceProxy(self.ns + '/keyboard_stop', Trigger)
             self.disable = rospy.ServiceProxy(self.ns + '/enable', SetBool)
             self.reference = rospy.ServiceProxy(self.ns + '/reference_here', Trigger)
+            self.acknowledge = rospy.ServiceProxy(self.ns + '/acknowledge_home_stop', Trigger)
             self.base_stop = rospy.Publisher('/cmd_vel_teleop', Twist, queue_size=1)
 
     def status_cb(self, msg):
@@ -57,7 +58,7 @@ class HomeClient:
             'lower_limit', 'upper_limit', 'drive_enabled', 'error_status', 'error_status2',
             'home_interlock', 'message') if k in state and state[k] != '')
 
-    def snapshot(self):
+    def snapshot(self, allow_retry=False):
         with self.lock:
             if self.status_time is None or time.monotonic() - self.status_time > 0.75:
                 raise RuntimeError('No fresh /lift/status; inspect the running lift node.')
@@ -78,7 +79,8 @@ class HomeClient:
         if state['error_status'] or state['error_status2'] or state.get('emcy'):
             raise RuntimeError('驱动故障 0x{:04X}/0x{:04X} EMCY={}'.format(
                 state['error_status'], state['error_status2'], state.get('emcy')))
-        if state['stop_latched'] or state['upper_limit'] or state.get('upper_escape_phase'):
+        if ((state['stop_latched'] and not (allow_retry and state.get('home_retryable') is True))
+                or state['upper_limit'] or state.get('upper_escape_phase')):
             raise RuntimeError('停止锁存' if state['stop_latched'] else '上限位有效或正在脱离上限位')
         if not state['motion_allowed']:
             raise RuntimeError('运动许可关闭')
@@ -110,11 +112,11 @@ class HomeClient:
     def prepare_home(self, session_id):
         """一个启动命令完成常规准备，不伪造反馈或静默重锚悬空坐标。"""
         deadline = time.monotonic() + 8
-        halted = disabled = referenced = False
+        halted = disabled = referenced = acknowledged = False
         after_action = None
         self.stage = '核验会话与坐标'
         while not rospy.is_shutdown() and time.monotonic() < deadline:
-            state, stamp = self.snapshot()
+            state, stamp = self.snapshot(allow_retry=True)
             if state.get('session_id') != session_id:
                 raise RuntimeError('准备期间升降节点重启，请检查节点退出原因。')
             if state.get('recovering'):
@@ -125,6 +127,21 @@ class HomeClient:
                 continue
             if not state['frame_confirmed'] and not state['lower_limit']:
                 raise RuntimeError('下限位未触发且本会话无可信参考，无法验证悬空计数。')
+            if state['stop_latched']:
+                self.stage = '核验上次回位监督停止'
+                if (state['busy'] or state['stopping'] or state['enabled'] or state['drive_enabled']
+                        or abs(state['velocity_rpm']) > 1 or state['home_interlock']
+                        or state.get('manual_input_recent')):
+                    time.sleep(.05)
+                    continue
+                if not acknowledged:
+                    result = self.acknowledge()
+                    if not result.success:
+                        raise RuntimeError('回位监督停止核验失败：' + result.message)
+                    acknowledged = True
+                    after_action = time.monotonic()
+                time.sleep(.05)
+                continue
             if state.get('enabled') or state.get('busy') or state.get('stopping'):
                 self.stage = '停止旧指令并等待停稳'
                 if not halted:
@@ -192,7 +209,7 @@ class HomeClient:
                 return 1
             if self.status_count < 2:
                 raise RuntimeError('未收到持续更新的 /lift/status，请检查升降节点。')
-            state, _ = self.snapshot()
+            state, _ = self.snapshot(allow_retry=not self.check_only)
             if self.check_only:
                 self.check_ready(state)
                 banner(True, '只读预检未发现阻断项。未发出收回指令，仍需现场核实坐标和限位。')
@@ -260,10 +277,18 @@ class HomeClient:
             return 1
         finally:
             if (attempted or self.preparing) and not complete:
+                # 后端已确认软件监督停车时保留恢复语义。普通故障、断流仍请求停止。
+                with self.lock:
+                    stopped_by_supervisor = (self.home_id and self.status.get('home_id') == self.home_id
+                                             and self.status.get('stop_latched') is True
+                                             and self.status.get('home_retryable') is True
+                                             and self.status_time is not None
+                                             and time.monotonic() - self.status_time <= .75)
                 try:
-                    result = self.stop()
-                    if not result.success:
-                        rospy.logerr('Stop rejected; verify standstill and use physical stop if needed.')
+                    if not stopped_by_supervisor:
+                        result = self.stop()
+                        if not result.success:
+                            rospy.logerr('Stop rejected; verify standstill and use physical stop if needed.')
                 except (rospy.ROSException, rospy.ServiceException):
                     rospy.logerr('Stop service unavailable; inspect drive supervision/physical stop.')
 

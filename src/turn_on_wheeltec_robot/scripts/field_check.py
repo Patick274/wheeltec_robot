@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 TOPICS = ('/joy', '/manual/keyboard_permit', '/manual/joy_result', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
           '/cmd_vel_planned', '/cmd_vel_nav', '/cmd_vel_nav_checked', '/cmd_vel',
-          '/lift/status', '/lift/manual_state', '/lift/keyboard_command', '/lift/base_motion_permit',
+          '/lift/status', '/lift/manual_state', '/lift/joy_home_lease', '/lift/keyboard_command', '/lift/base_motion_permit',
           '/outdoor_guard/state', '/move_base/status', '/move_base/cancel',
           '/tf', '/tf_static', '/usb_cam/camera_info')
 
@@ -24,8 +24,9 @@ def kernel_record(folder, enabled):
             with (folder/'kernel.jsonl').open('w', encoding='utf8') as out, (
                     folder/'kernel.stderr').open('w', encoding='utf8') as err:
                 try:
-                    proc = subprocess.Popen(['journalctl', '--kernel', '--follow', '--since', 'now',
-                                             '--output=json', '--no-pager'], stdout=out, stderr=err)
+                    proc = subprocess.Popen(['journalctl', '-f', '--since', 'now',
+                                             '-o', 'json', '--no-pager', '_TRANSPORT=kernel'],
+                                            stdout=out, stderr=err)
                 except OSError as exc:
                     err.write(str(exc))
                 try:

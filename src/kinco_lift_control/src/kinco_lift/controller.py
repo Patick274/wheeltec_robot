@@ -15,6 +15,10 @@ class LiftError(RuntimeError):
     pass
 
 
+class HomeSupervisionStop(LiftError):
+    """回位监督停车，仍须核验本会话参考与实际停稳才能由操作者重新使能。"""
+
+
 class LiftReject(LiftError):
     """请求校验拒绝:什么都没写什么都没动,只回绝;不锁存不撤参考.
 
@@ -162,6 +166,11 @@ class LiftController:
         self.took_control = False
         self.home_active = False
         self.home_interrupted = False
+        self.home_finish_deadline = None
+        self.home_stable_since = None
+        self.home_stable_last = None
+        self.home_stable_samples = 0
+        self.home_retryable = False
         # 只记录close路径的停机回执,不代表电机已停稳;停稳只能由反馈确认.
         self.stop_confirmed = False
         self.guard_thread = threading.Thread(target=self._guard_loop, daemon=True)
@@ -299,8 +308,7 @@ class LiftController:
                     self.word, self.error_status, self.error_status2, self.sdo.emcy))
             if self.startup_counts is None:
                 self.startup_counts = self.position  # 诊断用，首帧绝不作为参考。
-            if self.armed:
-                self._check_interlock()
+            if self.armed or self.home_active or self.home_retryable:
                 if self.cfg.zones and self.frame_confirmed:
                     tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
                     precision = self.sdo.read(0x6410, sub=3)
@@ -316,6 +324,8 @@ class LiftController:
                         self.reference = None
                         self.frame_confirmed = self.keyboard_confirmed = False
                         raise LiftError('Both travel limits active; inspect wiring/IO configuration.')
+            if self.armed:
+                self._check_interlock()
                 # 2026-12-02起预算仅作状态显示,不再强制锁存(用户决定);驱动器I2t(2601 bit11)仍是热兜底
                 now = time.monotonic()
                 if self.guard_active and now - self.guard_since > 0.5:
@@ -323,7 +333,9 @@ class LiftController:
                         raise LiftError('No fresh toggling node-guard response.')
                 if not self.word & 4:
                     raise LiftError('Drive unexpectedly left operation-enabled state.')
-            if self.armed and self.upper_escape_phase:
+            if self.home_finish_deadline is not None:
+                self._verify_home_finish()
+            elif self.armed and self.upper_escape_phase:
                 self._upper_escape_poll()
             elif self.armed and self.recovering:
                 self._recover_poll()
@@ -598,6 +610,9 @@ class LiftController:
             self._enable_drive(3)
             self.poll()
             self._check_escape_interlock()
+            reason = self.home_running_interlock()
+            if reason:
+                raise LiftError(reason)
             if any(self._limits()):
                 raise LiftError('Travel limit changed during home enable; inspect before retry.')
             self.home_cruise, self.home_approach = cruise, approach
@@ -607,6 +622,11 @@ class LiftController:
             self.recover_deadline = time.monotonic() + timeout
             self.recover_halt_started = None
             self.home_active = self.armed = self.recovering = self.busy = True
+            self.home_finish_deadline = self.home_stable_since = None
+            self.home_stable_last = None
+            self.home_stable_samples = 0
+            self.command_rpm = 0
+            self.home_speed_step_at = None
             self._set_home_speed()
             self.last_error = 'Home descending under supervision; confirm lower limit and standstill.'
 
@@ -614,6 +634,16 @@ class LiftController:
         requested = (self.home_approach if
                      self.position <= self.cfg.home_slow_boundary(self.home_cruise) else self.home_cruise)
         rpm = min(requested, self._speed_cap())
+        # 起动先给50rpm，随后每100ms最多增加25rpm。超速保护值不变。
+        now = time.monotonic()
+        previous = abs(self.command_rpm)
+        if self.home_speed_step_at is None:
+            rpm = min(rpm, 50)
+            self.home_speed_step_at = now
+        elif rpm > previous:
+            rpm = min(rpm, previous + 25) if now - self.home_speed_step_at >= .1 else previous
+            if rpm > previous:
+                self.home_speed_step_at = now
         self.command_rpm = -rpm
         self.recover_velocity = -self.cfg.velocity_raw(rpm)
         self._write(0x60FF, self.recover_velocity, size=4, signed=True)
@@ -623,6 +653,11 @@ class LiftController:
         with self.lock:
             if self.latched or not self.frame_confirmed:
                 raise LiftReject('Cannot resume manual control with a fault or unconfirmed frame.')
+            if self.home_finish_deadline is not None:
+                self.poll()
+                if self.home_finish_deadline is not None:
+                    raise LiftReject('Home is verifying disabled standstill; wait for completion.')
+                return
             if not self.recovering:
                 if (self.home_interrupted and self.armed and self.control_mode == 3
                         and not self.command_rpm and not self.key_direction and not self.stopping):
@@ -655,7 +690,15 @@ class LiftController:
             if reason:
                 raise LiftError(reason)
             if abs(self.velocity) > self.cfg.velocity_raw(self.home_cruise * 1.25 + 1):
-                raise LiftError('Home feedback speed exceeds requested envelope.')
+                detail = 'Home feedback speed exceeds requested envelope: actual={:.2f}rpm limit={:.2f}rpm.'.format(
+                    self.velocity * 1875 / (512 * self.cfg.counts), self.home_cruise * 1.25 + 1)
+                # 126rpm 仍立即停车。仅小幅同向超调可在重新确认后由操作者接管。
+                retry_cap = min(self.cfg.max_rpm, self.home_cruise * 1.5 + 1)
+                if (self.velocity < 0 and abs(self.velocity) <= self.cfg.velocity_raw(retry_cap)
+                        and not self._limits()[1]
+                        and self.position <= self.home_lowest + self._tolerance_counts()):
+                    raise HomeSupervisionStop(detail)
+                raise LiftError(detail + ' Severe/reversed feedback: inspect drive.')
             if self.position > self.home_lowest + self._tolerance_counts():
                 raise LiftError('Home reversed away from the lower limit.')
             self.home_lowest = min(self.home_lowest, self.position)
@@ -686,6 +729,7 @@ class LiftController:
                 self._write(0x60FF, self.recover_velocity, size=4, signed=True)
             return
         self._write(0x60FF, 0, size=4, signed=True)
+        self.command_rpm = 0
         if self.recover_halt_started is None:
             self.recover_halt_started = time.monotonic()
         if abs(self.velocity) > self.cfg.velocity_raw(1):
@@ -698,19 +742,72 @@ class LiftController:
         self._wait_word(lambda w: w & 0x6F == 0x21)
         # 进程存活期间guard帧继续流动;撤防100C会让重新使能后的运动被判通信中断.
         self.armed = False
-        self.recovering = self.busy = False
-        full_home = self.home_active
-        self.home_active = False
         self.command_rpm = 0
         self.recover_velocity = 0
-        if full_home:
-            self.poll()  # 撤使能后的最终位置和开关，不能沿用减速前缓存。
-            if self.word & 4 or self._limits() != (True, False) or abs(self.velocity) > self.cfg.velocity_raw(1):
-                raise LiftError('Lower limit/standstill/disable changed during final home verification.')
-            self._record_checked_reference()
-            self.last_error = 'Recovery complete at lower limit; physical reference verified.'
+        if self.home_active:
+            # 保持回位互锁，直到后续连续反馈证实下限位、停稳与失能。
+            self.home_finish_deadline = time.monotonic() + 2
+            self.home_stable_since = None
+            self.home_stable_last = None
+            self.home_stable_samples = 0
+            self.last_error = 'Home verifying lower limit after disable.'
         else:
+            self.recovering = self.busy = False
             self.last_error = 'Recovery complete at lower limit; call reference_here to establish reference.'
+
+    def _verify_home_finish(self):
+        now = time.monotonic()
+        lower, upper = self._limits()
+        tolerance = self.cfg.coordinate_tolerance * self.cfg.counts / self.cfg.mm_rev
+        if self.word & 4 or upper or abs(self.position - self.cfg.zones.lower) > tolerance:
+            raise LiftError('Unsafe home final feedback: SW=0x{:04X} counts={} limits={}/{}.'
+                            .format(self.word, self.position, lower, upper))
+        reason = self.home_running_interlock()
+        if reason:
+            raise LiftError(reason)
+        if abs(self.velocity) > self.cfg.velocity_raw(self.home_cruise * 1.25 + 1):
+            raise LiftError('Excessive speed after home disable.')
+        if now >= self.home_finish_deadline:
+            raise HomeSupervisionStop('Home final standstill/lower switch not stable in 2s: '
+                                      'counts={} velocity_raw={} lower={}.'
+                                      .format(self.position, self.velocity, lower))
+        if lower and abs(self.velocity) <= self.cfg.velocity_raw(1):
+            if self.home_stable_last is None or now - self.home_stable_last > .35:
+                self.home_stable_since = now
+                self.home_stable_samples = 0
+            self.home_stable_last = now
+            self.home_stable_samples += 1
+            if self.home_stable_samples >= 3 and now - self.home_stable_since >= .2:
+                self._record_checked_reference()
+                self.home_finish_deadline = self.home_stable_since = None
+                self.home_stable_last = None
+                self.home_active = self.recovering = self.busy = False
+                self.last_error = 'Recovery complete at lower limit; physical reference verified.'
+                return
+        else:
+            self.home_stable_since = self.home_stable_last = None
+            self.home_stable_samples = 0
+
+    def acknowledge_home_stop(self):
+        """RB 只确认可恢复的软件回位停止。真实驱动故障及参考丢失仍需处理。"""
+        with self.lock:
+            self.cfg.validate_motion()
+            if not self.home_retryable or not self.frame_confirmed or self.reference is None:
+                raise LiftReject('Home stop has no retained verified reference.')
+            self.poll()
+            if self.stopping or self.armed or self.word & 4 or abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftReject('Home stop: wait for disabled standstill.')
+            reason = self.recovery_interlock()
+            if reason:
+                raise LiftReject(reason)
+            lower, upper = self._limits()
+            if lower and not upper:
+                self._record_checked_reference()
+            else:
+                self._confirm_midair(upper)
+            self.latched = self.home_retryable = False
+            self.keyboard_confirmed = True
+            self.last_error = 'Operator acknowledged verified home supervision stop.'
 
     def _check_escape_interlock(self):
         reason = self.recovery_interlock()
@@ -1125,6 +1222,7 @@ class LiftController:
             self.busy = self.armed = False
             self.target = self.target_mm = None
             self.latched = True
+            self.home_retryable = False
             self.last_error = reason
             self.key_direction = 0
             self.key_time = None
@@ -1133,6 +1231,9 @@ class LiftController:
             self.position_rpm = 0
             self.recovering = False
             self.home_active = False
+            self.home_finish_deadline = self.home_stable_since = None
+            self.home_stable_last = None
+            self.home_stable_samples = 0
             self.recover_velocity = 0
             self.upper_escape_phase = ''
             confirmed = False
@@ -1183,6 +1284,7 @@ class LiftController:
             self._write(0x6040, 0x0006)
             self.sdo.emcy = 0
             self.latched = False
+            self.home_retryable = False
             self.reference = None
             self.keyboard_confirmed = False
             self.frame_confirmed = False
@@ -1202,6 +1304,8 @@ class LiftController:
                     stopping=self.stopping,
                     referenced=self.reference is not None, reference_counts=self.reference,
                     home_active=self.home_active, home_interrupted=self.home_interrupted,
+                    home_verifying=self.home_finish_deadline is not None,
+                    home_retryable=self.home_retryable,
                     position_counts=self.position, position_mm=self._height(self.position),
                     target_mm=self.target_mm, velocity_raw=self.velocity,
                     statusword=self.word, digital_inputs=self.inputs,
@@ -1229,11 +1333,15 @@ class LiftController:
 
     def fail(self, reason):
         """异常统一入口:撤销零点,记录原因,并尽力请求停机."""
+        if isinstance(reason, HomeSupervisionStop) and self.frame_confirmed and self.reference is not None:
+            if self.stop(str(reason)):
+                self.home_retryable = True
+                return True
         self.connected = False
         self.reference = None
         self.keyboard_confirmed = False
         self.frame_confirmed = False
-        return self.stop(reason)
+        return self.stop(str(reason))
 
     def failsafe_halt(self):
         """进程崩溃退出的兜底:本会话接管过驱动器才尽力清零速度指令并关断.

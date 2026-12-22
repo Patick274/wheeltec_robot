@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import rospy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool, Float64, Int8, String, UInt64
+from std_msgs.msg import Bool, Float64, Int8, String, UInt64, Time
 from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
 from kinco_lift_control.srv import MoveLift, MoveLiftResponse, JogLift, JogLiftResponse
 from kinco_lift_control.srv import MoveTopHeight, MoveTopHeightResponse
@@ -40,6 +40,8 @@ class LiftNode:
         self.home_id = None
         self.interrupted_home_id = None
         self.last_manual_input = None
+        self.joy_lease_at = None
+        self.joy_owned_home = False
         self.cfg = LiftConfig(params)
         # update_speed_zones热更新成功后写回此yaml;缺省不持久化只告警.
         self.config_path = params.get('config_path')
@@ -77,7 +79,7 @@ class LiftNode:
         self.axis = LiftController(sdo, self.cfg,
                                    self.parking.health_reason if self.allow_moving else self.parking.reason,
                                    self.current_speed_cap, recovery_interlock=self.parking.reason,
-                                   home_running_interlock=lambda: self.parking.home_running_reason(self.home_spike_grace))
+                                   home_running_interlock=self.home_running_reason)
         # rospy.on_shutdown只在signal_shutdown时运行;崩溃退出的未处理异常不触发它,
         # 必须另挂解释器级兜底,否则驱动器残留60FF继续溜车(2026-10-27事故).
         atexit.register(self.failsafe_shutdown)
@@ -99,15 +101,19 @@ class LiftNode:
                                                  self.base_request_cb, queue_size=1, tcp_nodelay=True)
         self.keyboard_sub = rospy.Subscriber('~keyboard_command', Int8,
                                              self.keyboard_cb, queue_size=1, tcp_nodelay=True)
+        self.joy_lease_sub = rospy.Subscriber('~joy_home_lease', Time,
+                                              self.joy_lease_cb, queue_size=1, tcp_nodelay=True)
         # 私有名称~会随launch中的节点名lift展开为/lift/enable等.
         self.services = [
             rospy.Service('~enable', SetBool, self.enable),
             rospy.Service('~stop', Trigger, self.stop),
             rospy.Service('~reset_fault', Trigger, self.reset),
+            rospy.Service('~acknowledge_home_stop', Trigger, self.acknowledge_home_stop),
             rospy.Service('~reference_here', Trigger, self.reference),
             rospy.Service('~reference_from_frame', Trigger, self.reference_from_frame),
             rospy.Service('~recover_to_lower_limit', Trigger, self.recover_to_lower_limit),
             rospy.Service('~home_to_lower_limit', Trigger, self.home_to_lower_limit),
+            rospy.Service('~home_from_joy', Trigger, lambda req: self.home_to_lower_limit(req, from_joy=True)),
             rospy.Service('~interrupt_home', Trigger, self.interrupt_home),
             rospy.Service('~escape_upper_limit', Trigger, self.escape_upper_limit),
             rospy.Service('~move', MoveLift, self.move),
@@ -212,7 +218,7 @@ class LiftNode:
                 return False, str(exc)
             except (CanError, OSError, LiftError, ValueError, OverflowError) as exc:
                 if self.axis.armed or self.axis.guard_active or self.axis.sdo.poisoned:
-                    self.axis.fail(str(exc))
+                    self.axis.fail(exc)
                 rospy.logwarn('Lift request rejected: %s', exc)
                 return False, str(exc)
 
@@ -223,6 +229,11 @@ class LiftNode:
     def reset(self, req):
         """Trigger:人工复位故障和停止锁存,同时撤销会话零点."""
         return TriggerResponse(*self._run(self.axis.reset))
+
+    def acknowledge_home_stop(self, req):
+        with self.action_lock:
+            ok, message = self._run(self.axis.acknowledge_home_stop)
+            return TriggerResponse(ok, '回位监督停止核验 | {} | {}'.format(message, self.feedback_detail()))
 
     def feedback_detail(self):
         s = self.axis.status()
@@ -242,6 +253,9 @@ class LiftNode:
 
         def advance():
             nonlocal generation, stage, ready
+            if axis.latched and axis.home_retryable:
+                stage = '核验回位监督停止'
+                axis.acknowledge_home_stop()
             if axis.latched or axis.stopping or axis.sdo.poisoned:
                 raise LiftReject('Fault/stop or invalid CAN session: ' + axis.last_error)
             if axis.recovering or axis.upper_escape_phase or (axis.armed and axis.control_mode != 3):
@@ -397,8 +411,27 @@ class LiftNode:
         """Trigger:高位受困应急锚点;帧完好核验后参考锚到zones.lower,到家后必须物理对零."""
         return TriggerResponse(*self._run(self.axis.reference_from_frame))
 
-    def home_to_lower_limit(self, req):
+    def joy_lease_cb(self, msg):
+        stamp = msg.data.to_sec()
+        age = rospy.Time.now().to_sec() - stamp
+        self.joy_lease_at = time.monotonic() - age if stamp > 0 and 0 <= age <= .5 else None
+
+    def joy_lease_valid(self):
+        stamp = self.joy_lease_at
+        return stamp is not None and 0 <= time.monotonic() - stamp <= .5
+
+    def home_running_reason(self):
+        if self.joy_owned_home and not self.joy_lease_valid():
+            return 'Gamepad home lease expired; stopping supervised descent.'
+        return self.parking.home_running_reason(self.home_spike_grace)
+
+    def home_to_lower_limit(self, req, from_joy=False):
         with self.action_lock:
+            if self.axis.recovering or self.axis.home_active:
+                return TriggerResponse(False, 'Another supervised recovery is already active.')
+            if from_joy and not self.joy_lease_valid():
+                return TriggerResponse(False, 'No fresh gamepad home lease.')
+            self.joy_owned_home = from_joy
             ok, message = self._run(lambda: self.axis.home_to_lower_limit(
                 rospy.get_param('~home_cruise_rpm', 100),
                 rospy.get_param('~home_approach_rpm', 100)))
@@ -473,8 +506,10 @@ class LiftNode:
               and status['frame_confirmed'] and status['control_mode'] == 3
               and not status['recovering'] and not status['upper_escape_phase']):
             phase = 'manual'
-        elif not (status['enabled'] or status['drive_enabled'] or status['busy']):
-            phase = 'idle'
+        elif not (status['enabled'] or status['drive_enabled'] or status['recovering']
+                  or status['upper_escape_phase']):
+            # LB 后的实际速度可能尚未稳定。底盘授权保持，底盘后端仍按实测速度互锁。
+            phase = 'settling' if status['busy'] else 'idle'
         else:
             phase = 'other'
         self.manual_pub.publish(String(data='{} {} {} {:.6f} {}'.format(
@@ -498,7 +533,7 @@ class LiftNode:
                 try:
                     self.axis.poll()
                 except (CanError, OSError, LiftError) as exc:
-                    self.axis.fail(str(exc))
+                    self.axis.fail(exc)
                     rospy.logerr_throttle(2.0, 'Lift stopped/locked: %s', exc)
                 self.publish()
             time.sleep(max(0, 1 / self.poll_hz - (time.monotonic() - started)))

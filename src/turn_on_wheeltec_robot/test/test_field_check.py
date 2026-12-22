@@ -36,12 +36,14 @@ class StopReport(unittest.TestCase):
     def test_kernel_collection_closes_on_record_failure(self):
         from field_check import kernel_record
         proc = Mock()
-        with tempfile.TemporaryDirectory() as folder, patch('field_check.subprocess.Popen', return_value=proc):
+        with tempfile.TemporaryDirectory() as folder, patch('field_check.subprocess.Popen', return_value=proc) as popen:
             with self.assertRaisesRegex(RuntimeError, 'bag failed'):
                 with kernel_record(Path(folder), True):
                     raise RuntimeError('bag failed')
         proc.terminate.assert_called_once()
         proc.wait.assert_called_once_with(timeout=2)
+        self.assertIn('_TRANSPORT=kernel', popen.call_args.args[0])
+        self.assertNotIn('--kernel', popen.call_args.args[0])
 
     def test_kernel_logger_absence_does_not_prevent_bag_recording(self):
         from field_check import kernel_record

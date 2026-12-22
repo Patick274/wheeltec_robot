@@ -73,6 +73,8 @@ class HomeClientTests(unittest.TestCase):
                 if axis.home_active and 'descending' in phases:
                     bus.position = bus.lower_counts
                 axis.poll()
+                if axis.home_stable_since is not None:
+                    axis.home_stable_since -= .21
                 node.publish()
                 client.status_cb(node.status_pub.publish.call_args.args[0])
                 client.status_time = time.monotonic() + .001
@@ -208,6 +210,27 @@ class HomeClientTests(unittest.TestCase):
         self.state(client)
         self.proxies['/lift/home_to_lower_limit'].return_value = wiring.Response(False, 'Motion locked')
         self.assertEqual(client.run(), 1)
+        self.proxies['/lift/stop'].assert_not_called()
+
+    def test_new_launch_can_acknowledge_verified_supervision_stop_once(self):
+        client = self.client()
+        self.state(client, stop_latched=True, home_retryable=True)
+        frames = iter([{}, dict(lower_limit=True)])
+        with patch.object(self.module.time, 'sleep',
+                          side_effect=lambda _: self.state(client, **next(frames))):
+            self.assertEqual(client.run(), 0)
+        self.proxies['/lift/acknowledge_home_stop'].assert_called_once()
+        self.proxies['/lift/home_to_lower_limit'].assert_called_once()
+        self.proxies['/lift/stop'].assert_not_called()
+
+    def test_failed_home_client_preserves_backend_supervision_stop(self):
+        client = self.client()
+        self.state(client)
+        self.proxies['/lift/home_to_lower_limit'].return_value = wiring.Response(True, 'home_id=run1 | ok')
+        with patch.object(self.module.time, 'sleep', side_effect=lambda _: self.state(
+                client, home_id='run1', stop_latched=True, home_retryable=True)):
+            self.assertEqual(client.run(), 1)
+        self.proxies['/lift/acknowledge_home_stop'].assert_not_called()
         self.proxies['/lift/stop'].assert_not_called()
 
     def test_rb_takeover_does_not_latch_new_manual_session(self):

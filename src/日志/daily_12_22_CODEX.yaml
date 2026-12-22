@@ -1,0 +1,104 @@
+date: '2026-12-22'
+timezone: Asia/Shanghai
+scope: 复盘现场数据并修复手柄与自动回位链路
+baseline: main@ce549b9
+source:
+  - daily_12_22_KIMI.yaml
+  - trial_12_21/E2_RB_RT_LB_RB/20261222_101944/trial.bag
+  - trial_12_21/G_回位中RB接管/20261222_102516/trial.bag
+
+现场证据复核:
+  已经通过: >-
+    Jetson 离线 328/328，开机自启正常，RB→RT→LB→RB 多轮通过，
+    回位中 RB 中断接管通过，整轮无 lift_node 异常退出。
+  LB底盘授权: >-
+    E2 中首次 LB 请求成功后，下一份升降反馈 drive_enabled=false 但速度 155.41rpm，
+    后续轮次还有 -286.18rpm 等瞬态。旧 lift_node 将这些反馈标为 other，
+    手柄收到 manual control released 后清除底盘武装与二次 LB 状态。
+    E2/G 包中无 /cmd_vel_teleop 运动样本，不能据服务回执认定底盘实机已保持运动权限。
+  F回位终点: >-
+    G 包开始时已锁存，位置约 57454 counts、下限位有效、转速约零、已失能。
+    锁存原因是 Lower limit/standstill/disable changed during final home verification。
+    实际失败瞬间位于 E2 和 G 包之间，不能确定单次核验中究竟哪一项异常。
+  G2超速: >-
+    100rpm 回位请求接受后约 40ms，首次异常反馈 -131.4068rpm，位置 4793570 counts，
+    超过原软件包络 126rpm。随后约 23ms 速度反馈降至 0.3916rpm，
+    位置 4790649 counts。该证据指向启动阶段的超限反馈，尚不能确定机械或驱动根因。
+  G手柄超时: >-
+    RB 中断服务耗时 0.218s，随后的 prepare_manual 耗时 0.405s，
+    合计约 0.623s，超时事件紧接两次同步服务。
+    同期 bag 中 /joy 每约 0.05s 到达，整包最大接收间隔约 0.088s，无零时间戳。
+    这支持控制回调被 RPC 阻塞的解释。无线接收器重发旧状态的可能性仍需现场验证。
+  USB采集: >-
+    七份 kernel.jsonl 均为空。kernel.stderr 均记录 journalctl 不支持 --kernel。
+    因此本次不能从内核数据确认 USB 断开或排除同 hub 干扰。
+  当前实机快照来自现场日志: >-
+    约 4790654 counts，悬空约 163mm，已失能停稳，旧版软件锁存且已清除参考。
+    新版不能恢复旧版已删除的参考，需要再次获得可信物理下限位后建立会话参考。
+
+代码修复:
+  LB后底盘武装: >-
+    增加 settling 反馈，表示升降已经失能但实测速度仍未归稳，
+    手柄保留第一次 LB 后的底盘武装和二次 LB 前提。
+    底盘后端继续核验实际速度、许可及故障。同步改动 lift_node 和 joycontrol。
+  终点连续核验: >-
+    下限位触发后仍先写零速并在实测停稳后失能。保持 home_active、recovering 和 busy，
+    核验后续至少三次反馈且连续稳定 0.2s，期间反馈间隔超过 0.35s 或开关/速度异常会重新计时。
+    最长等 2s。合格才建立物理参考及报告完成。等待期不重新使能或继续下降。
+    驱动再使能、上限位、坐标越界或过大速度立即停机。
+  速度监督: >-
+    默认回位从 50rpm 起动，每次相隔至少 100ms 增加不超过 25rpm，逐步到设定 100rpm。
+    原超速保护不变，100rpm 回位反馈超过 126rpm 立即停机，记录实际值与阈值。
+    小幅同向超调且参考可信时保留可恢复标志，许可恢复上界为目标 cruise 的 1.5 倍+1rpm，
+    同时受 max_motor_rpm 限制。该上界只决定停车后的恢复分类，不是允许继续运动的阈值。
+    严重超速、反向反馈和坐标完整性异常仍按故障锁存并撤销参考。
+  软件停止恢复: >-
+    对可恢复的回位监督停止（小幅同向超速、终检超时），在原会话继续核验精度与计数。
+    操作者明确按 RB 或重新启动 quick_home 时，后端核实停稳、失能、必要联锁、限位、
+    驱动无故障、参考可信及新鲜反馈，解除软件锁存后才允许新任务。
+    回位客户端失败退出时不覆盖已经执行的可恢复停车。无参考、真实驱动故障、通信异常和严重超速仍拒绝。
+  手柄异步服务与独立监督: >-
+    将 RB 准备、LB 停车失能、回位、回位中断和停止的 RPC 转至串行工作线程。
+    输入回调和 20Hz 定时器不等待 RPC。服务执行期间抑制旧运动指令。
+    LB 失能尚未返回时记录后续有效 RB 或第二次 LB，等服务完成再按最新输入与反馈推进。
+    RB 准备期间按 LB 优先停止失能。断流期间撤销许可，迟到的使能或回位结果请求停止。
+    手柄使用 /lift/home_from_joy，后端单独验证 /lift/joy_home_lease 的 0.5s 新鲜度。
+    独立 quick_home 使用原 /lift/home_to_lower_limit，不依赖手柄。保留真断流停车及候补键盘互斥。
+  取证: >-
+    内核采集中改用 journalctl -f --since now -o json --no-pager _TRANSPORT=kernel，
+    新增 /lift/joy_home_lease 录包话题。旧 --kernel 不兼容问题已在调用参数中修复，
+    现场需验证系统 journal 及读取权限。
+
+离线验证:
+  环境: Windows Python 3.11、模拟 CAN、ROS 适配桩、真实 C++ 手柄回调编译与异步服务测试
+  升降套件:
+    命令: python -m unittest discover -s src/kinco_lift_control/tests
+    总数: 314
+    通过: 312
+    跳过: 2
+    失败: 0
+    跳过原因: Windows 无 POSIX SIGKILL 与真实 waitpid 信号环境，待 Jetson 补跑
+    C++生产回调场景: 45
+  底盘和采集套件:
+    命令: python -m unittest discover -s src/turn_on_wheeltec_robot/test
+    总数: 24
+    通过: 24
+    失败: 0
+  合计: 338 项中 336 项通过，2 项跳过，0 项失败
+  覆盖: >-
+    新增终点瞬态等待与超时、启动斜坡、131.4068rpm 超限后的明确 RB 重试、严重反向/超速拒绝、
+    精度改变后撤销可恢复资格、quick_home 重新发起与失败退出、LB 失能瞬态、
+    慢服务期间持续输入及真实模拟断流、RB 准备中 LB 优先、后端手柄回位许可过期、采集参数。
+  现场验证边界: >-
+    本次为离线修改。目前没有实机反馈验证新起动斜坡能否消除实际超调，也没有记录 F 的失败瞬间。
+    保留既有真实限位/坐标/速度/驱动故障门禁与现场标定参数。
+
+现场复测顺序:
+  - 同步本次源码并配套重建 wheeltec_joy 与 kinco_lift_control，再核对运行中的节点版本。
+  - Linux 补跑离线套件、核对 ROS 服务 /lift/home_from_joy 与 /lift/acknowledge_home_stop、录包和内核采集是否正常。
+  - 处理旧版已清参考的悬空状态，可信物理下限位建立参考后，验证 RB→RT→松开→LB→底盘操作→RB→RT/LT。
+  - 测试双 LB 回位，录取终点前后实测速度、下限位、位置、home_verifying 和停止结果。检查回位起动 50→75→100rpm 的实际速度曲线。
+  - 测试回位中 RB 接管、快速双 LB、服务期间 LB 优先、真实手柄断连停车。观察 /joy、/manual/joy_result 和 /lift/joy_home_lease。
+  - 在可信参考态测试无参数 quick_home。旧内核取证无效，继续验证 Kvaser 与手柄 USB 分线及设备事件。
+
+交付: 本地修改，历史现场日志与 bag 保留，未部署或运行真实设备，也未提交或推送。

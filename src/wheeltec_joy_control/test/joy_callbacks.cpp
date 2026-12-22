@@ -5,6 +5,10 @@
 #include <vector>
 #include <limits>
 #include <iostream>
+#include <atomic>
+#include <thread>
+#include <chrono>
+#include <mutex>
 #define ROS_WARN_THROTTLE(...) ((void)0)
 #define ROS_WARN(...) ((void)0)
 #define ROS_INFO(...) ((void)0)
@@ -16,7 +20,15 @@ namespace std_srvs {
 struct Trigger { struct { bool success=true; std::string message; } response; };
 struct SetBool : Trigger { struct { bool data; } request; };
 }
-static double clock_s=1;
+struct TestClock {
+  std::atomic<double> value{1};
+  operator double() const {return value.load();}
+  void operator+=(double seconds){value.store(value.load()+seconds);}
+};
+static TestClock clock_s;
+static std::mutex mock_mutex;
+static std::vector<std::string> events;
+static std::atomic<bool> block_prepare{false}, prepare_entered{false}, release_prepare{false};
 namespace ros {
 struct Time {
   double t;
@@ -50,24 +62,32 @@ static double speed=0, angz=0, liny=0;
 namespace ros {
 struct Subscriber {};
 struct Publisher {
-  void publish(std_msgs::String v){result=v.data;}
-  void publish(std_msgs::Time v){keyboard_permit=v.data.toSec();}
+  std::string name;
+  void publish(std_msgs::String v){std::lock_guard<std::mutex> lock(mock_mutex); result=v.data; events.push_back(v.data);}
+  void publish(std_msgs::Time v){if(name=="/manual/keyboard_permit") keyboard_permit=v.data.toSec();}
   void publish(geometry_msgs::Twist v){speed=v.linear.x; angz=v.angular.z; liny=v.linear.y;}
   void publish(std_msgs::Int8 v){direction=v.data; if(!v.data) ++neutrals;}
 };
 struct ServiceClient {
   std::string name;
   bool call(std_srvs::Trigger& srv){
+    if (name=="/lift/prepare_manual" && block_prepare)
+    {
+      prepare_entered=true;
+      for (int i=0; i<2000 && !release_prepare; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::lock_guard<std::mutex> lock(mock_mutex);
     calls.push_back(name); srv.response.success=name!=rejected;
     if(srv.response.success){
       if(name=="/lift/prepare_manual") phase="manual";
-      if(name=="/lift/home_to_lower_limit") phase="home";
+      if(name=="/lift/home_from_joy") phase="home";
       if(name=="/lift/interrupt_home" || name=="/lift/enable_keyboard") phase="idle";
     }
     srv.response.message=srv.response.success?"ok":"denied"; return true;
   }
   bool call(std_srvs::SetBool& srv){
-    enable_values.push_back(srv.request.data);
+    {std::lock_guard<std::mutex> lock(mock_mutex); enable_values.push_back(srv.request.data);}
     return call(static_cast<std_srvs::Trigger&>(srv));
   }
 };
@@ -80,7 +100,7 @@ using WallDuration=Duration;
 struct NodeHandle {
   explicit NodeHandle(const char* = ""){}
   template<class T> void param(const char*,T& v,T def){v=def;}
-  template<class T> Publisher advertise(std::string,int){return {};}
+  template<class T> Publisher advertise(std::string name,int){return {name};}
   template<class T> ServiceClient serviceClient(std::string n){return {n};}
   template<class T,class F,class N> Subscriber subscribe(const char*,int,F fn,N* node){
     send=[=](sensor_msgs::Joy::ConstPtr msg){(node->*fn)(msg);}; return {};
@@ -104,12 +124,15 @@ void spin(){}
 // A/B/Y无动作，固定差速。RT=axes[5]升，LT=axes[2]降。
 int main(int argc,char** argv) {
   if(argc!=2) return 2;
-  WheeltecJoy node;
   const std::string name=argv[1];
+  const bool asynchronous = name=="slow_rpc" || name=="slow_rpc_loss" || name=="slow_rpc_lb";
+  WheeltecJoy node(asynchronous ? std::launch::async : std::launch::deferred);
   sensor_msgs::Joy msg;
   auto frame=[&](){
-    if(feedback) state(std::make_shared<std_msgs::String>(std_msgs::String{
-        session+" "+phase+(parked?" 1 ":" 0 ")+std::to_string(clock_s)}));
+    std::string value;
+    {std::lock_guard<std::mutex> lock(mock_mutex);
+      value=session+" "+phase+(parked?" 1 ":" 0 ")+std::to_string(static_cast<double>(clock_s));}
+    if(feedback) state(std::make_shared<std_msgs::String>(std_msgs::String{value}));
     msg.header.stamp=ros::Time::now();
     send(std::make_shared<sensor_msgs::Joy>(msg));
     tick();
@@ -155,6 +178,47 @@ int main(int argc,char** argv) {
     return direction!=0;
   }
   frame();
+  if(asynchronous){
+    block_prepare=true;
+    msg.buttons[5]=1; frame();
+    for(int i=0;i<1000 && !prepare_entered;++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if(!prepare_entered){release_prepare=true;return 1;}
+    msg.buttons[5]=0;
+    if(name=="slow_rpc_loss"){
+      clock_s+=.6; tick();
+      if(keyboard_permit!=0){release_prepare=true;return 2;}
+    } else {
+      for(int i=0;i<14;++i){clock_s+=.05;frame();}
+      std::lock_guard<std::mutex> lock(mock_mutex);
+      if(std::find(events.begin(),events.end(),"joy_stream timeout disarmed")!=events.end()){
+        release_prepare=true;return 3;
+      }
+    }
+    if(name=="slow_rpc_lb"){msg.buttons[4]=1;frame();msg.buttons[4]=0;frame();}
+    release_prepare=true;
+    for(int i=0;i<200;++i){
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      frame();
+      if(name=="slow_rpc" && neutrals>0) break;
+      if(name=="slow_rpc_loss"){
+        std::lock_guard<std::mutex> lock(mock_mutex);
+        if(std::find(calls.begin(),calls.end(),"/lift/stop")!=calls.end()) break;
+      }
+      if(name=="slow_rpc_lb"){
+        std::lock_guard<std::mutex> lock(mock_mutex);
+        if(std::find(enable_values.begin(),enable_values.end(),false)!=enable_values.end() &&
+           phase=="idle" && result.find("lift_disable accepted")!=std::string::npos) break;
+      }
+    }
+    if(name=="slow_rpc_lb") {
+      for(int i=0;i<10;++i){std::this_thread::sleep_for(std::chrono::milliseconds(2));frame();}
+    }
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    if(name=="slow_rpc") return speed<=0 || direction!=1;
+    if(name=="slow_rpc_lb") return speed<=0 || direction!=0;
+    std::lock_guard<std::mutex> lock(mock_mutex);
+    return speed!=0 || direction!=0 || std::count(calls.begin(),calls.end(),"/lift/stop")!=1;
+  }
   if(name=="enable_neutral"){
     msg.buttons[5]=1; frame();
     msg.buttons[5]=0; frame();
@@ -181,8 +245,16 @@ int main(int argc,char** argv) {
     return calls!=std::vector<std::string>{RB};
   }
   auto settle=[&](){for(int i=0;i<12;++i){clock_s+=.05; frame();}};
-  const std::string HOME="/lift/home_to_lower_limit";
+  const std::string HOME="/lift/home_from_joy";
   auto press=[&](int key){msg.buttons[key]=1; frame(); msg.buttons[key]=0; frame();};
+  if(name=="lb_settling"){
+    press(5); press(4); phase="settling"; frame();
+    msg.axes[1]=1; msg.axes[5]=-1; frame();
+    if(speed<=0 || direction!=0) return 1;
+    msg.axes[1]=msg.axes[5]=0; phase="idle"; frame();
+    press(5); msg.axes[1]=1; msg.axes[5]=-1; frame();
+    return speed<=0 || direction!=1;
+  }
   if(name=="lb_fast" || name=="lb_cancel" || name=="lb_wait_loss"){
     press(5); press(4); parked=false; press(4);
     settle();

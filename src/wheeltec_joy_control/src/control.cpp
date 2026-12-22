@@ -10,6 +10,9 @@
 #include <cmath>
 #include <stdexcept>
 #include <sstream>
+#include <atomic>
+#include <future>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -40,7 +43,8 @@
 class WheeltecJoy
 {
 public:
-  WheeltecJoy()
+  explicit WheeltecJoy(std::launch service_policy = std::launch::async)
+    : service_policy_(service_policy)
   {
     ros::NodeHandle pnh("~");
     // 底盘参数
@@ -84,10 +88,11 @@ public:
     enable_cli_  = nh_.serviceClient<std_srvs::SetBool>(lift_ns_ + "/enable_keyboard");
     result_pub_ = nh_.advertise<std_msgs::String>("/manual/joy_result", 10);
     halt_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/keyboard_stop");
-    home_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/home_to_lower_limit");
+    home_cli_    = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/home_from_joy");
     interrupt_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/interrupt_home");
     stop_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/stop");
     keyboard_permit_ = nh_.advertise<std_msgs::Time>("/manual/keyboard_permit", 1);
+    joy_home_lease_ = nh_.advertise<std_msgs::Time>(lift_ns_ + "/joy_home_lease", 1);
     last_frame_ = ros::SteadyTime::now().toSec();
     joy_sub_ = nh_.subscribe<sensor_msgs::Joy>("joy", 1, &WheeltecJoy::joyCallback, this);
     state_sub_ = nh_.subscribe<std_msgs::String>(lift_ns_ + "/manual_state", 1, &WheeltecJoy::stateCallback, this);
@@ -95,6 +100,128 @@ public:
   }
 
 private:
+  enum class Action { None, Enable, Disable, Home, Interrupt, Stop };
+
+  void startAction(Action action)
+  {
+    if (action_ != Action::None) return;
+    action_ = action;
+    action_cancelled_ = false;
+    base_active_ = false;
+    lift_dir_ = 0;
+    publishCommands();
+    service_result_ = std::async(service_policy_, [this, action]() {
+      switch (action)
+      {
+        case Action::Enable: return callTrigger(prepare_cli_, "prepare_manual");
+        case Action::Disable:
+        {
+          const bool halted = callTrigger(halt_cli_, "keyboard_stop");
+          const bool disabled = setEnabled(false);
+          return halted && disabled;
+        }
+        case Action::Home:
+          return callTrigger(confirm_cli_, "confirm_keyboard_coordinates") &&
+                 !action_cancelled_ && callTrigger(home_cli_, "home_to_lower_limit");
+        case Action::Interrupt: return callTrigger(interrupt_cli_, "interrupt_home");
+        case Action::Stop: return callTrigger(stop_cli_, "stop_home_on_signal_loss");
+        default: return false;
+      }
+    });
+    // 测试可注入 deferred，现场默认由独立线程执行 RPC。
+    if (service_policy_ == std::launch::deferred) finishAction();
+  }
+
+  void finishAction()
+  {
+    if (action_ == Action::None || !service_result_.valid()) return;
+    if (service_result_.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) return;
+    const Action completed = action_;
+    bool ok = false;
+    try { ok = service_result_.get(); }
+    catch (const std::exception& exc)
+    {
+      action_cancelled_ = true;
+      report("lift_service", false, exc.what());
+    }
+    action_ = Action::None;
+    const double now = ros::SteadyTime::now().toSec();
+    const bool cancelled = action_cancelled_ || now - last_joy_time_ > joy_timeout_;
+    feedback_after_ = ros::WallTime::now().toSec();
+    if (completed == Action::Stop) return;
+    if (cancelled || stop_after_action_)
+    {
+      stop_after_action_ = false;
+      after_disable_ = Action::None;
+      interrupt_after_home_ = false;
+      disable_after_enable_ = false;
+      armed_ = lift_armed_ = lb_ready_ = home_requested_ = false;
+      need_neutral_ = true;
+      if (completed == Action::Home || completed == Action::Interrupt || completed == Action::Enable)
+        startAction(Action::Stop);
+      return;
+    }
+    if (completed == Action::Disable)
+    {
+      lb_ready_ = ok;
+      neutral_until_ = now + .5;
+      const Action next = after_disable_;
+      after_disable_ = Action::None;
+      if (ok && next == Action::Home && motion_centered_)
+      {
+        pending_home_ = true;
+        home_deadline_ = now + 3;
+        report("home", true, "Preparing; waiting for neutral and parked feedback");
+      }
+      else if (next == Action::Enable && input_centered_)
+        callConfirmEnable();  // 失能未确认时也由后端决定是否可以安全复用。
+    }
+    else if (completed == Action::Home)
+    {
+      home_requested_ = ok;
+      if (ok) lb_ready_ = false;
+      else need_neutral_ = true;
+      if (ok && interrupt_after_home_)
+      {
+        armed_ = lift_armed_ = false;
+        startAction(Action::Interrupt);
+      }
+      interrupt_after_home_ = false;
+    }
+    else if (completed == Action::Interrupt)
+    {
+      if (ok)
+      {
+        home_requested_ = external_home_ = false;
+        if (input_centered_ && interrupt_resume_)
+          callConfirmEnable();
+        else
+          report("manual", false, "Home stopped; release controls and press RB again");
+      }
+      need_neutral_ = true;
+    }
+    else if (completed == Action::Enable)
+    {
+      if (disable_after_enable_)
+      {
+        disable_after_enable_ = false;
+        lift_armed_ = false;
+        armed_ = ok;
+        startAction(Action::Disable);
+        return;
+      }
+      armed_ = lift_armed_ = ok;
+      lb_ready_ = false;
+      if (ok)
+      {
+        neutral_until_ = now + .5;
+        std_msgs::Int8 neutral;
+        neutral.data = 0;
+        lift_pub_.publish(neutral);
+      }
+    }
+  }
+
   // 时间戳是短时键盘许可，零值立即撤销。只有手柄断流且结束回中补发才交还。
   void publishKeyboardPermit(bool grant)
   {
@@ -106,6 +233,12 @@ private:
 
   void invalidate()
   {
+    publishHomeLease(false);
+    after_disable_ = Action::None;
+    interrupt_after_home_ = false;
+    disable_after_enable_ = false;
+    if (action_ != Action::None && action_ != Action::Stop)
+      action_cancelled_ = true;
     pending_home_ = false;
     base_active_ = false;
     lift_dir_ = 0;
@@ -116,7 +249,8 @@ private:
     {
       armed_ = lift_armed_ = false;
       home_requested_ = false;
-      callTrigger(stop_cli_, "stop_home_on_signal_loss");
+      if (action_ == Action::None) startAction(Action::Stop);
+      else stop_after_action_ = true;
     }
   }
 
@@ -131,9 +265,12 @@ private:
     if (age < -0.01 || age > .75 || stamp < feedback_after_) return;
     feedback_at_ = ros::SteadyTime::now().toSec() - std::max(0., age);
     parked_ = parked == 1;
+    feedback_phase_ = phase;
     std::getline(in, feedback_reason_);
     const bool restart = !session_.empty() && session_ != session;
     session_ = session;
+    if (action_ != Action::None && !restart) return;
+    if (restart && action_ != Action::None) action_cancelled_ = true;
     external_home_ = phase == "home" && !home_requested_;
     if (restart || phase == "blocked" || phase == "other" || external_home_ ||
         (home_requested_ && phase != "home") || (lift_armed_ && phase != "manual"))
@@ -166,22 +303,12 @@ private:
       report("home", false, "Waiting for fresh parked feedback timed out:" + feedback_reason_);
       return;
     }
-    if (now < neutral_until_ || !parked_ || now - feedback_at_ > .75) return;
+    if (now < neutral_until_ || !parked_ || now - feedback_at_ > .75 ||
+        feedback_phase_ != "idle") return;
     pending_home_ = false;
     neutral_until_ = 0;
     lift_was_active_ = false;
-    if (!callTrigger(confirm_cli_, "confirm_keyboard_coordinates")) return;
-    if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
-    {
-      report("home", false, "Stale joy input after coordinate check; descent cancelled");
-      return;
-    }
-    home_requested_ = callTrigger(home_cli_, "home_to_lower_limit");
-    if (home_requested_)
-    {
-      lb_ready_ = false;
-      feedback_after_ = ros::WallTime::now().toSec();
-    }
+    startAction(Action::Home);
   }
 
   void linkState(const std::string& state)
@@ -226,6 +353,7 @@ private:
     }
     linkState("online");
     last_joy_time_ = now - age;
+    publishHomeLease(action_ != Action::Stop && (!action_cancelled_ || action_ == Action::None));
     if (prev_buttons_.size() != joy->buttons.size())
     {
       invalidate();
@@ -263,7 +391,39 @@ private:
     const bool disable = joy->buttons[btn_lift_disable_];
     const bool enable = joy->buttons[btn_lift_enable_];
     const bool off_center = lin_key != 0 || ang_key != 0 || rt || lt;
+    input_centered_ = !off_center && !disable;
+    motion_centered_ = !off_center;
     const bool rb_edge = enable && !prev_buttons_[btn_lift_enable_];
+    if (action_ != Action::None)
+    {
+      // 按键和看门狗始终处理新帧，RPC 执行期间不发布旧运动指令。
+      base_active_ = false;
+      lift_dir_ = 0;
+      if (off_center) need_neutral_ = true;
+      if (action_ == Action::Disable)
+      {
+        if (off_center || (enable && disable)) after_disable_ = Action::None;
+        else if (rb_edge) after_disable_ = Action::Enable;
+        else if (disable && !prev_buttons_[btn_lift_disable_]) after_disable_ = Action::Home;
+      }
+      if (action_ == Action::Enable && disable)
+        disable_after_enable_ = true;
+      if (action_ == Action::Interrupt && disable)
+        interrupt_resume_ = false;
+      if (action_ == Action::Home && rb_edge)
+      {
+        interrupt_after_home_ = true;
+        interrupt_resume_ = input_centered_;
+      }
+      else if (action_ == Action::Home && off_center && !interrupt_after_home_)
+      {
+        action_cancelled_ = true;
+        publishHomeLease(false);
+      }
+      prev_buttons_ = joy->buttons;
+      finishAction();
+      return;
+    }
     if (pending_home_)
     {
       base_active_ = false;
@@ -294,15 +454,8 @@ private:
       publishCommands();
       armed_ = lift_armed_ = false;
       lb_ready_ = false;
-      if (callTrigger(interrupt_cli_, "interrupt_home"))
-      {
-        home_requested_ = external_home_ = false;
-        if (!disable && !off_center)
-          callConfirmEnable();
-        else
-          report("manual", false, "Home stopped; release controls and press RB again");
-      }
-      need_neutral_ = true;
+      interrupt_resume_ = input_centered_;
+      startAction(Action::Interrupt);
       prev_buttons_ = joy->buttons;
       return;
     }
@@ -346,10 +499,7 @@ private:
         else if (!home_requested_)
         {
           lift_armed_ = false;
-          const bool halted = callTrigger(halt_cli_, "keyboard_stop");
-          const bool disabled = setEnabled(false);
-          lb_ready_ = halted && disabled;
-          neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
+          startAction(Action::Disable);
         }
       }
       return;
@@ -379,6 +529,7 @@ private:
   void timerCallback(const ros::WallTimerEvent&)
   {
     const double now = ros::SteadyTime::now().toSec();
+    finishAction();
     if ((armed_ || lift_armed_ || home_requested_ || pending_home_ || lb_ready_) &&
         now - feedback_at_ > .75)
     {
@@ -386,7 +537,7 @@ private:
       invalidate();
       report("lift_feedback", false, "No fresh /lift/manual_state; session=" + session_);
     }
-    publishKeyboardPermit(!external_home_ && !home_requested_ && !pending_home_ && now - last_frame_ > joy_timeout_ && now >= neutral_until_
+    publishKeyboardPermit(action_ == Action::None && !external_home_ && !home_requested_ && !pending_home_ && now - last_frame_ > joy_timeout_ && now >= neutral_until_
                           && !base_active_ && !lift_dir_ && !lift_was_active_);
     // 此处只能检测 /joy 断流，不能识别接收器仍在重发旧状态的无线掉线。
     if (ros::SteadyTime::now().toSec() - last_joy_time_ > joy_timeout_)
@@ -398,6 +549,13 @@ private:
       return;
     }
     publishCommands();
+  }
+
+  void publishHomeLease(bool valid)
+  {
+    std_msgs::Time msg;
+    if (valid) msg.data = ros::Time::now();
+    joy_home_lease_.publish(msg);
   }
 
   void publishCommands()
@@ -461,15 +619,7 @@ private:
       report("RB", false, "Input expired during stop; return to neutral and retry");
       return;
     }
-    armed_ = lift_armed_ = callTrigger(prepare_cli_, "prepare_manual");
-    if (armed_)
-    {
-      feedback_after_ = ros::WallTime::now().toSec();
-      neutral_until_ = ros::SteadyTime::now().toSec() + 0.5;
-      std_msgs::Int8 neutral;
-      neutral.data = 0;
-      lift_pub_.publish(neutral);
-    }
+    startAction(Action::Enable);
   }
 
   bool setEnabled(bool enabled)
@@ -491,9 +641,10 @@ private:
   ros::NodeHandle nh_;
   ros::Subscriber joy_sub_, state_sub_;
   std::string session_, feedback_reason_;
+  std::string feedback_phase_;
   double feedback_at_ = -1, feedback_after_ = 0, home_deadline_ = 0;
   bool parked_ = false, pending_home_ = false, external_home_ = false;
-  ros::Publisher base_pub_, lift_pub_, keyboard_permit_, result_pub_;
+  ros::Publisher base_pub_, lift_pub_, keyboard_permit_, result_pub_, joy_home_lease_;
   bool granting_keyboard_ = false;
   std::string link_state_;
   double last_frame_ = 0, handover_until_ = 0;
@@ -518,6 +669,14 @@ private:
   bool need_neutral_ = true, lift_needs_release_ = false;
   std::vector<int> prev_buttons_;
   geometry_msgs::Twist base_cmd_;
+  Action action_ = Action::None;
+  Action after_disable_ = Action::None;
+  std::launch service_policy_;
+  std::atomic<bool> action_cancelled_{false};
+  bool stop_after_action_ = false, input_centered_ = false, motion_centered_ = false;
+  bool interrupt_resume_ = false, interrupt_after_home_ = false;
+  bool disable_after_enable_ = false;
+  std::future<bool> service_result_;  // 最后析构，保证工作线程使用的服务对象仍存活。
 };
 
 int main(int argc, char** argv)

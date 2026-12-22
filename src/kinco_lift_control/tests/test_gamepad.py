@@ -67,7 +67,8 @@ class GamepadTests(unittest.TestCase):
                          'home_interrupt_rejected', 'home_interrupt_held', 'home_lost', 'lb_held',
                          'lb_disable_rejected', 'lb_confirm_rejected', 'home_no_zero',
                          'lb_fast', 'lb_cancel', 'lb_wait_loss', 'session', 'feedback_lost',
-                         'external_home', 'home_done'):
+                         'external_home', 'home_done', 'lb_settling', 'slow_rpc', 'slow_rpc_loss',
+                         'slow_rpc_lb'):
                 with self.subTest(case=case):
                     result = run_compiler_process([exe, case], env=env)
                     self.assertEqual(result.returncode, 0)

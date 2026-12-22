@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 from kinco_lift.canopen import SdoClient
-from kinco_lift.controller import LiftConfig, LiftController, LiftError, LiftReject
+from kinco_lift.controller import LiftConfig, LiftController, LiftError, LiftReject, HomeSupervisionStop
 from kinco_lift.simulator import SimulatedCan
 import test_ros_wiring as wiring
 
@@ -57,6 +57,11 @@ class HomeTests(unittest.TestCase):
 
     def test_default_is_100rpm_and_cancel_does_not_resume(self):
         self.start()
+        self.assertEqual(self.bus.od[(0x60FF, 0)][2], -self.cfg.velocity_raw(50))
+        for rpm in (75, 100):
+            self.axis.home_speed_step_at -= .11
+            self.axis.poll()
+            self.assertEqual(self.bus.od[(0x60FF, 0)][2], -self.cfg.velocity_raw(rpm))
         self.assertEqual(self.bus.od[(0x60FF, 0)][2], -self.cfg.velocity_raw(100))
         self.axis.operator_halt()
         self.axis.poll()
@@ -109,6 +114,9 @@ class HomeTests(unittest.TestCase):
         self.axis.frame_confirmed = False
         self.axis.reference_from_frame()
         self.start(cruise_rpm=1000, approach_rpm=100)
+        for _ in range(38):
+            self.axis.home_speed_step_at -= .11
+            self.axis._set_home_speed()
         self.assertEqual(self.bus.od[(0x60FF, 0)][2], -self.cfg.velocity_raw(1000))
         self.bus.position = self.cfg.zones.down_switch + round(2 * 65536 / 2.25)
         self.axis.feedback_time = time.monotonic() - 1
@@ -170,9 +178,97 @@ class HomeTests(unittest.TestCase):
         self.bus.position = 0
         self.axis.feedback_time = time.monotonic() - 1
         self.axis.poll()
+        self.assertTrue(self.axis.recovering and self.axis.home_active)
+        self.assertFalse(self.bus.enabled)
+        self.axis.poll()
+        self.axis.home_stable_since -= .21
+        self.axis.poll()
+        self.axis.poll()
         self.assertFalse(self.axis.recovering)
         self.assertFalse(self.bus.enabled)
         self.assertEqual(self.bus.od[(0x60FF, 0)][2], 0)
+
+    def test_final_verification_waits_for_stable_feedback_without_reenabling(self):
+        self.start()
+        self.bus.position = 0
+        self.axis.feedback_time -= 1
+        self.axis.poll()
+        original = self.axis.sdo.read
+        # 失能后的速度/开关瞬态，即12-22终检故障的候选输入。
+        for index_to_change, value in ((0x606C, self.cfg.velocity_raw(85)), (0x60FD, 0)):
+            with patch.object(self.axis.sdo, 'read', side_effect=lambda index, *a, **kw:
+                              value if index == index_to_change else original(index, *a, **kw)):
+                self.axis.poll()
+                self.assertTrue(self.axis.home_active)
+                self.assertIsNone(self.axis.home_stable_since)
+                self.assertFalse(self.bus.enabled)
+        self.axis.poll()
+        self.axis.home_stable_since -= .21
+        self.axis.poll()
+        self.axis.poll()
+        self.assertFalse(self.axis.recovering or self.axis.latched or self.bus.enabled)
+        self.assertEqual(self.axis.reference, 0)
+        self.assertEqual(self.speeds()[-1], 0)
+
+    def test_final_verification_timeout_latches_and_never_descends_again(self):
+        self.start()
+        self.bus.position = 0
+        self.axis.feedback_time -= 1
+        self.axis.poll()
+        self.axis.home_finish_deadline -= 3
+        original = self.axis.sdo.read
+        with patch.object(self.axis.sdo, 'read', side_effect=lambda index, *a, **kw:
+                          0 if index == 0x60FD else original(index, *a, **kw)):
+            with self.assertRaises(HomeSupervisionStop) as exc:
+                self.axis.poll()
+        self.axis.fail(exc.exception)
+        self.assertTrue(self.axis.latched and self.axis.home_retryable and self.axis.frame_confirmed)
+        self.assertFalse(self.bus.enabled)
+        self.axis.acknowledge_home_stop()
+        self.assertFalse(self.axis.latched or self.bus.enabled)
+
+    def test_overspeed_recoverable_stop_requires_fresh_healthy_reference(self):
+        self.start()
+        original = self.axis.sdo.read
+        with patch.object(self.axis.sdo, 'read', side_effect=lambda index, *a, **kw:
+                          -self.cfg.velocity_raw(131.4068) if index == 0x606C else original(index, *a, **kw)):
+            with self.assertRaisesRegex(HomeSupervisionStop, '131.41rpm.*126.00rpm') as exc:
+                self.axis.poll()
+        self.axis.fail(exc.exception)
+        self.assertTrue(self.axis.latched and self.axis.home_retryable)
+        self.assertTrue(self.axis.frame_confirmed)
+        self.assertFalse(self.bus.enabled)
+        self.axis.acknowledge_home_stop()
+        self.assertFalse(self.axis.latched or self.bus.enabled)
+        self.axis.enable(keyboard=True)
+        self.assertTrue(self.bus.enabled)
+        self.assertEqual(self.axis.command_rpm, 0)
+
+    def test_overspeed_then_precision_fault_revokes_recovery(self):
+        self.start()
+        self.axis.fail(HomeSupervisionStop('Overspeed'))
+        self.bus.od[(0x6410, 3)][2] = 32768
+        with self.assertRaises(LiftError) as exc:
+            self.axis.acknowledge_home_stop()
+        self.axis.fail(exc.exception)
+        self.assertFalse(self.axis.home_retryable or self.axis.frame_confirmed)
+        self.assertTrue(self.axis.latched)
+
+    def test_severe_or_reverse_overspeed_is_not_retryable(self):
+        for rpm in (-200, 131.4):
+            with self.subTest(rpm=rpm):
+                if not self.axis.frame_confirmed:
+                    self.axis.reset()
+                    self.axis.reference_from_frame()
+                self.start()
+                original = self.axis.sdo.read
+                with patch.object(self.axis.sdo, 'read', side_effect=lambda index, *a, **kw:
+                                  round(self.cfg.velocity_raw(abs(rpm)) * (1 if rpm > 0 else -1))
+                                  if index == 0x606C else original(index, *a, **kw)):
+                    with self.assertRaisesRegex(LiftError, 'Severe/reversed') as exc:
+                        self.axis.poll()
+                self.axis.fail(exc.exception)
+                self.assertFalse(self.axis.home_retryable or self.axis.frame_confirmed or self.bus.enabled)
 
     def test_lower_stop_timeout_is_two_seconds_from_trigger(self):
         self.start()
@@ -284,6 +380,11 @@ class HomeNodeTests(unittest.TestCase):
                 n.axis.feedback_time -= 1
                 n.axis.poll()
                 self.assertFalse(self.bus.enabled)
+                self.assertTrue(n.axis.home_active)
+                n.axis.poll()
+                n.axis.home_stable_since -= .21
+                n.axis.poll()
+                n.axis.poll()
                 self.assertEqual(n.axis.reference, self.bus.lower_counts)
                 self.assertEqual(n.axis.status()['position_mm'], 0)
 
@@ -318,3 +419,34 @@ class HomeNodeTests(unittest.TestCase):
             self.assertFalse(self.node._run(self.node.axis.poll)[0])
         self.assertTrue(self.node.axis.latched)
         self.assertFalse(self.bus.enabled)
+
+    def test_joy_home_requires_live_lease_and_expires_in_real_node(self):
+        n = self.node
+        self.assertFalse(n.home_to_lower_limit(None, from_joy=True).success)
+        n.joy_lease_at = time.monotonic()
+        self.assertTrue(n.home_to_lower_limit(None, from_joy=True).success)
+        n.joy_lease_at -= .6
+        self.assertFalse(n._run(n.axis.poll)[0])
+        self.assertTrue(n.axis.latched)
+        self.assertFalse(n.axis.home_retryable or self.bus.enabled)
+
+    def test_explicit_rb_recovers_overspeed_but_not_real_fault(self):
+        n = self.node
+        self.assertTrue(n.home_to_lower_limit(None).success)
+        n.axis.fail(HomeSupervisionStop('Overspeed'))
+        self.assertTrue(n.prepare_manual(None).success)
+        self.assertTrue(self.bus.enabled)
+        self.assertFalse(n.axis.latched)
+        n.axis.fail(LiftError('Drive fault'))
+        self.assertFalse(n.prepare_manual(None).success)
+        self.assertFalse(self.bus.enabled)
+
+    def test_lb_settling_feedback_is_distinct_from_other_task(self):
+        n = self.node
+        n.axis.poll()
+        n.axis.velocity = n.cfg.velocity_raw(155)
+        n.publish()
+        self.assertIn(' settling ', n.manual_pub.publish.call_args.args[0].data)
+        n.axis.velocity = 0
+        n.publish()
+        self.assertIn(' idle ', n.manual_pub.publish.call_args.args[0].data)

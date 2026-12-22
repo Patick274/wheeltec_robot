@@ -1,0 +1,57 @@
+date: '2026-12-22'
+timezone: Asia/Shanghai
+author: KIMI (现场)
+scope: 12-19 CODEX 重构 (main@6044c00) 的 Jetson 部署验证 + 现场运动验证
+baseline: main@6044c00
+关联: 重构需求_20261219.md / daily_12_19_CODEX.yaml
+
+部署验证 (12-21 16:52~16:56):
+  离线测试: 'Jetson Python3.8.10 实跑: kinco_lift_control 304/304 PASS (含 Windows 跳过的 2 项 POSIX 实测), turn_on_wheeltec_robot 24/24 PASS, 合计 328/328'
+  构建: 'catkin_make --pkg wheeltec_joy kinco_lift_control 通过; joycontrol 815096B, lift_node/quick_home 中继更新; lift_watch.py 按设计由 launch-prefix 从源码空间加载, 不在 devel/lib'
+  部署: 'systemctl --user restart wheeltec-joy-robot; 新栈 16:56:33 起, lift_watch 父进程包裹 lift_node, ~/.ros/log/phm_lift/exit.jsonl 正常记录 spawn/session'
+  注意: 当日 16:40 旧栈在 16:43 git 更新前已启动, 重启前跑的确实是旧码; 16:56 重启后全新码
+
+现场验证记录:
+  环境: 'can0 UP; Kvaser Dev9/11 + xpad Dev14/40 仍在同一 4 口 hub (Bus1-Port2 子树), 12-18 实锤毒化拓扑未整改; 手柄 Flydigi 空闲签名 LT/RT=+1.0 正常'
+  A_quick_home_悬空拒绝 (12-21 17:03):
+    现象: 'quick_home 拒绝: 下限位未触发且本会话无可信参考, 无法验证悬空计数 (position=6190737)'
+    判定: '设计内阻断 (重启边界: 悬空+无参考禁止自动重锚), 拒绝理由明确 ✓'
+  B_RB悬空拒绝 (12-21 17:05):
+    现象: 'RB→prepare_manual 拒绝: No verified reference in this session, lower limit inactive; reference_from_frame cannot be inferred from raw counts'
+    判定: '设计内阻断 ✓; 但发现: 悬空+无参考时 RB 与 quick_home 双双被拒, 唯一恢复是 recover_to_lower_limit / reference_from_frame 两条服务路径'
+  C_D_恢复循环 (12-21 17:13~17:35):
+    过程: 'recover_to_lower_limit 单次限距实测 ~18.6mm/10s@50rpm, 超时即 LiftError 锁存, 每次需先 reset_fault 清锁再调用; 共 11 次, 6190737→56266 counts (~210mm), 压限位后 reference_here 建参考 (ref=56267)'
+    判定: 恢复路径走通 ✓; 全程零故障字, 监控 poll 监督正常
+    脚本: /tmp/recover_loop.py (一次性, 供参考)
+  E2_RB_RT_LB_RB核心回归 (12-22 10:19~10:23):
+    现象: 'RB(prepare_manual accepted)→RT 升(56271→最高 6890504 counts≈234mm, 松手自停)→LB(keyboard_stop+lift_disable, 底盘武装保留)→RB 再使能 accepted; 用户复测 4~5 轮一致'
+    判定: PASS ✓ 重构修复的三条路径(失能补零/近下端拒绝/失能后再使能)现场全部成立
+  F_双LB回位_终检锁存 (12-22 10:24 许, home_id=c069b3e65c834387a0c27ca80beace3e):
+    现象: '双 LB→home accepted→confirm_keyboard_coordinates→home_to_lower_limit→物理回到 57452 压限位, 但末段核验报错锁存: Lower limit/standstill/disable changed during final home verification (controller.py:709, 失能握手后单点 poll 核验 word/limits/velocity)'
+    后果: 锁存+参考被清, RB 被循环拒绝; 用户连按 20+ 次无解, 只能 rosservice reset_fault 解锁
+    现状佐证: 锁存时 lower_limit=true/velocity≈0/已失能, 三条件事后全部满足→核验瞬时被瞬态(弹簧蠕升回弹/采样时序)顶破, 非持续故障
+    判定: '回位物理动作成功但验收判 FAIL: 终检单点采样过严, 且锁存代价=清参考+手柄无恢复路径'
+  G_回位中RB接管 (12-22 10:25~10:33, home_id=fb296f95a58947a287459ebc64018623):
+    现象: '回位中途 RB→interrupt_home accepted(停稳与失能)→同次 prepare_manual accepted 恢复手动使能; 期间 joy_stream 瞬断一次(timeout armed→online armed 自愈)'
+    判定: RB 接管 PASS ✓; joy_stream 瞬断待 kernel.jsonl 复盘 USB
+  G2_二次回位_中段超速锁存 (home_id=4711787893f94d83a0b1ec09f992a0bb):
+    现象: '接管后用户再发双 LB 回位, 中段(≈4.79M counts 悬空)报错锁存: Home feedback speed exceeds requested envelope'
+    判定: 'FAIL: 回位速度包络监督被顶破(起动/换段/重力牵拉瞬态或门限过紧), 同样锁存+清参考'
+
+发现与待复盘 (按优先级):
+  P1_回位链路两次锁存: '终检单点采样(709行)与速度包络监督均在瞬态顶破后即 LiftError→锁存+清参考; 请复盘 (a)门限/采样是否过严 (b)瞬态锁存是否应保留参考、降级为仅禁自动运动 (c)弹簧蠕升物理量需从 bag 转速/计数/限位分开判读'
+  P2_手柄无清锁存路径: '锁存后 RB 循环拒绝, 现场只能 rosservice /lift/reset_fault; 需求"自动准备与真实故障边界"在操作端缺一环, 请设计手柄侧解锁/重试语义'
+  P3_悬空+无参考恢复成本: 'recover_to_lower_limit ~18.6mm/次×人工循环; 21cm 耗时 ~4 分钟 11 次调用; 是否允许 RB 触发"仅向下"受限恢复模式由 GPT 权衡'
+  P4_USB拓扑未整改: 'xpad 与 Kvaser 仍同 hub; G 项出现一次 joy_stream 瞬断自愈; 取证在 trial G 的 kernel.jsonl'
+  P5_lift_feedback_WARN: 'LB 释放后手柄侧迟到 stop/neutral 反馈被拒(manual control released), 语义正确但 WARN 级噪音, 建议降级或注释'
+
+未测项: 长按 RT/LT; 接收器断连停车; 有参考态独立 quick_home
+
+当前快照 (12-22 10:33):
+  柱体: '悬空 4790654 counts (≈163mm), 已失能, 静止, stop_latched=true, referenced=false (留待复盘后处理; 若需立即归位: reset_fault→recover 循环→reference_here)'
+  节点: '全程零退出; exit.jsonl 仅 16:56 与今早 10:13 两次 spawn/session; 拒绝风暴期间无异常'
+  CAN: 'can0 UP, connected=true, error_status=0, emcy=0, 无 URB 毒化迹象'
+  systemd: 'wheeltec-joy-robot (user) active; 今朝开机自启正常'
+
+取证包: 'src/日志/trial_12_21/{A_quick_home,B_RB_LT下到底,C_恢复到下限位,D_恢复循环2,E_RB_RT_LB_RB,E2_RB_RT_LB_RB,G_回位中RB接管}/<时间戳>/ (trial.bag+kernel.jsonl); 目录名 12_21 为建目录日, E2/G 实为 12-22 上午录制'
+分析方法: 'python3 src/turn_on_wheeltec_robot/scripts/field_check.py audit <bag> --exit-log ~/.ros/log/phm_lift/exit.jsonl'

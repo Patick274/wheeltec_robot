@@ -55,3 +55,26 @@ baseline: main@6044c00
 
 取证包: 'src/日志/trial_12_21/{A_quick_home,B_RB_LT下到底,C_恢复到下限位,D_恢复循环2,E_RB_RT_LB_RB,E2_RB_RT_LB_RB,G_回位中RB接管}/<时间戳>/ (trial.bag+kernel.jsonl); 目录名 12_21 为建目录日, E2/G 实为 12-22 上午录制'
 分析方法: 'python3 src/turn_on_wheeltec_robot/scripts/field_check.py audit <bag> --exit-log ~/.ros/log/phm_lift/exit.jsonl'
+
+bb9809f修复版现场复测 (12-22 14:29~15:24, KIMI):
+  部署核验:
+    离线: 'Jetson 338/338 (kinco 314 含2项POSIX补跑 + field 24); 测试工装 joy_callbacks.cpp 直接 g++ 缺 -pthread 已补 (test_gamepad.py), 正式 CMakeLists 已有 Threads::Threads'
+    重启: 'catkin 重建后 systemctl --user 重启; 新服务 /lift/home_from_joy, /lift/acknowledge_home_stop, /lift/joy_home_lease 上线; exit_trace 新会话 22164dd2'
+    内核采集: 'journalctl _TRANSPORT=kernel 权限与参数均通 (phm 用户直读); 空闲窗口 kernel.jsonl 为空属正常, 断连测试时成功捕获 USB 事件'
+    参考恢复: 重启后悬空 194839 counts, recover_to_lower_limit×1 + reference_here 建参考 (ref=59922)
+  现场复测结果:
+    E回归: 'RB 使能/RT 升降+松停/LB 失能保底盘武装/LB 后 RB 再使能 多轮全过; RB↔LB 快速连击异步服务无阻塞无拒答'
+    底盘授权保留: '用户实测 LB 失能升降后推左摇杆底盘实动 ✓ (修复点生效; 监视窗口未捕到非零 cmd_vel_teleop, 包内有记录可复核)'
+    双LB回位×5: '全部干净完成, 终检连续核验通过, 每次自动建立物理参考 (59471/59115/59564/59452/59565), 零锁存零故障; 含底部启动即时完成与长距 159mm 全程'
+    回位中RB接管: 'interrupt_home 停稳→同次 prepare_manual 恢复手动使能, interrupted_home_id 记录正确, 参考保留不清除 ✓'
+    quick_home: 'Home complete: lower limit active, stopped and disabled. 底部已停稳态核验即完成, 不盲降 ✓'
+    断连停车: '用户实测 RT 上行途中拔接收器立即停车 ✓; 内核证据 15:23:15/44/47 usb 1-2.2.3.4 disconnect 序列 (接收器改插 1-2.2.3.4, 仍与 Kvaser 同 Bus1-Port2 子树)'
+  回位起动斜坡取证复核 (A4 包 4 段曲线):
+    结论: 'G2 起动超调(-131rpm@40ms 顶破 126 包络)在新码完全消除; 50rpm 起步+每 100ms+25rpm 步进清晰可辨, 4 段全程最大反馈 -105rpm, 包络余量 ≥20%'
+    附带观察: 'RB 接管瞬间制动反拖出现 +176rpm 反向瞬态, 因监督已移交未误判, 处理正确; 接管后手动 RT 全速 ≈1000rpm'
+  遗留:
+    - '接收器仍与 Kvaser 同子树 (1-2.2.3.4 vs 1-2.2.4), 分线整改未做; 今日全程无 URB 毒化发作, 风险依旧'
+    - 'lift_feedback rejected: manual control released 仍为 WARN 级噪音 (语义正确, 建议降级)'
+    - '端点阻挡后须回中+重新 RB 方可动 (release arrows 提示语有误导), 操作员手册需写明'
+  当前快照 (12-22 15:24): '柱体压下限位 59565 counts, 失能, referenced=true, 零故障零锁存; 接收器已拔 (测试结束); 栈在线'
+  取证包: 'src/日志/trial_12_22/{A2,A3,A4,B2,C2,D2_quick_home,E3}*/<时间戳>/'

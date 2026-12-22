@@ -54,7 +54,7 @@ class GamepadTests(unittest.TestCase):
             exe = str(Path(tmp) / 'joy_test.exe')
             env = os.environ.copy()
             env['PATH'] = str(Path(compiler).parent) + os.pathsep + env['PATH']
-            result = run_compiler_process([compiler, '-std=c++11', '-I', tmp,
+            result = run_compiler_process([compiler, '-std=c++11', '-pthread', '-I', tmp,
                                            'joy_callbacks.cpp', '-o', exe], cwd=folder,
                                           capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)

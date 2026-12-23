@@ -37,7 +37,9 @@ class PacketStream {
       }
       if (pending_.size() < packet_size) return false;
       std::copy_n(pending_.begin(), packet_size, packet.begin());
-      if (word(packet, 2) >= 36000 || word(packet, 4) == 0) {
+      // M10 每圈有一帧把 8° 报成 368°(回绕延迟), 属正常帧, 由消费方取模;
+      // 只拒绝超出两周(720°)的值和零转速这类真垃圾。
+      if (word(packet, 2) >= 72000 || word(packet, 4) == 0) {
         pending_.erase(pending_.begin());
         continue;
       }

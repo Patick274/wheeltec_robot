@@ -188,7 +188,8 @@ void LSM10::recvThread()
     last_read = now_steady;
     stream.append(bytes, count);
     while (stream.next(packet)) {
-      const double degree = word(packet, 2) / 100.0;
+      // 角度字段每圈有一帧报 368° 实为 8°(回绕延迟), 统一取模归一。
+      const double degree = std::fmod(word(packet, 2) / 100.0, 360.0);
       if (last_degree >= 0 && degree < last_degree && last_degree - degree < 180)
         continue;  // 小幅逆序为异常报文，不能作为新一圈。
       const bool skipped = last_degree >= 0 &&
@@ -285,6 +286,8 @@ void LSM10::pubScanThread()
     pub_.publish(msg);
   }
 }
+
+}  // namespace ls
 
 /*
  * 信号处理函数: 收到 Ctrl+C(SIGINT)或 SIGTERM 时优雅退出

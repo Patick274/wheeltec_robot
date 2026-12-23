@@ -60,3 +60,47 @@ baseline: main@decf0e4，包含同工作区未提交的12-22 CAN复联修复
   现有离线结果不能替代上述实机验收。
 参考: src/all_control_command/OUTDOOR.md
 交付: 本地源码及日志，尚未提交和推送，未启动或操作真实机器人。
+
+---
+date: '2026-12-23'
+author: KIMI
+scope: 导航首轮实机第1~2步(Jetson构建补跑、CAN/手柄核对、建图叠加层启动与双雷达零发布排障)
+baseline: main@5290b0a + 工作区 lsm10_v2 两处修复(本提交)
+
+第1步 Jetson离线检查+隔离构建:
+  离线测试: >-
+    kinco_lift_control 325/325(含 Windows 跳过的2项 POSIX, Jetson 补跑通过)、
+    turn_on_wheeltec_robot 33/33、usb_cam 8/8, 合计 366 全过。
+  阻塞bug1(HEAD带入): >-
+    5290b0a 提交的 lsm10.cpp 丢失 namespace ls 闭合 }, catkin_make 编不过
+    (lsm10.cpp:312 expected '}' at end of input)。CODEX 的 Windows g++ 模拟编译未覆盖该文件完整编译, 漏检。
+    工作区补 } 后隔离构建 EXIT=0, 7 个可执行文件齐; 随后工作区 catkin_make 把新雷达二进制部署进 devel。
+    推论: 12-22 现场部署的 lsm10_v2_double 是旧解析版, 今天的双雷达修复此前从未真正编译部署。
+  CAN复联核对: can0 ERROR-ACTIVE 500k, 601/581 SDO(60FD/606C/2601/2602)周期流量正常。
+  手柄/急停实测: 用户 RB 武装+推杆车动、LB 停止失能确认(场地小, 距离项跳过)。
+
+第2步 建图叠加层排障(双雷达零发布):
+  现象: >-
+    roslaunch all_control_command outdoor_overlay.launch mode:=mapping 后,
+    lsm10_v2_1/_2/_double/gmapping 进程全活, 但 /scan1 /scan2 /scan 及 difop 零发布、零 stdout。
+  取证: >-
+    旁路抓原始串口(/tmp/lidar1_raw.bin, 88108字节/4秒): 帧结构 A5 5A + 角度/转速 + 42点 + FA FB 帧尾,
+    实测帧周期 92 字节(90 数据 + 2 帧尾); A5 5A 间隔 956/957 全为 92, 无丢字节无设备信息包。
+    角度序列 ...338,353,368,23,38... 每圈 24 帧, 其中 8° 帧被雷达报成 368°(=360+8, 回绕延迟), 每圈固定 1 帧。
+  阻塞bug2(新驱动解析): >-
+    CODEX 新驱动 PacketStream 校验 angle>=36000 即丢弃并逐字节重扫, 368° 帧触发假同步/错位,
+    每圈必产生角度 gap>22.5° → recvThread 的 cycle_has_gap 每圈为真 → "缺包圈不发布"策略导致 100% 不发布。
+    离线模拟证实: 修复前 0/40 圈可发布。
+  修复: >-
+    scan_packet.h 校验阈值 36000→72000(368° 帧放行, 仅拒绝两周以上真垃圾);
+    lsm10.cpp recvThread 角度 std::fmod(·,360°) 归一, 368°→8° 序列连续。
+    离线模拟修复后 39/40 圈可发布(首圈不完整属正常)。
+  实机验证: 重建 lsm10_v2 后重启叠加层, /scan1 /scan2 /scan 三路约 10Hz 发布,
+    gmapping 出 /map(192×384@0.05m), TF map→odom_combined 正常。
+  注: >-
+    rostopic hz 在该环境多次误报无流(改用 echo -n 1 对比 seq 确认连续), 后续排查先用 echo 采样。
+
+当前状态: 建图链路就绪, 等用户低速动车建图; 之后保存现场地图并实测雷达方向/障碍物角度距离/车轮廓。
+待办: 建图→保存→导航叠加层→AMCL/TF 核对→单点授权首测→扩展项(绕行/接管/取消/异常)。
+复盘建议(GPT): CODEX 离线验证需补"真实串口数据回放"与"整包编译"两项, 368° 编码特性应写入驱动注释与测试用例。
+

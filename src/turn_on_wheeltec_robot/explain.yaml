@@ -38,7 +38,7 @@
 #   wheeltec_lidar.launch: 雷达启动,rplidar_mode 可选思岚 A1/A2/A3/S1,
 #     镭神 M10 单/双,C16 等(默认 ls_M10_double 双雷达)
 #   mapping.launch:      建图(gmapping/hector/karto 三种算法)
-#   navigation.launch:   导航(底层+雷达+map_server+amcl+send_mark)
+#   navigation.launch:   导航叠加层(雷达+map_server+amcl+move_base，复用已启动的基础栈)
 #     地图文件用 map_file 参数指定,默认 map/third.yaml
 #   rrt_slam.launch:     配合 rrt_exploration 包的自主探索建图
 #   robot_model_visualization.launch: 只发布模型和 TF(RViz 看车用)
@@ -71,7 +71,7 @@
 # 常用命令:
 #   只开底盘:   roslaunch turn_on_wheeltec_robot turn_on_wheeltec_robot.launch
 #   建图:       roslaunch turn_on_wheeltec_robot mapping.launch
-#   导航:       roslaunch turn_on_wheeltec_robot navigation.launch
+#   导航:       roslaunch turn_on_wheeltec_robot navigation.launch map_file:=现场地图yaml绝对路径
 #   自主探索:   roslaunch turn_on_wheeltec_robot rrt_slam.launch
 #   绑定串口:   sudo bash scripts/wheeltec_udev.sh(新电脑只需执行一次)
 

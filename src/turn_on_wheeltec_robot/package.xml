@@ -62,6 +62,8 @@
   <depend>std_msgs</depend>
   <exec_depend>std_srvs</exec_depend>
   <exec_depend>rosbag</exec_depend>
+  <exec_depend>rviz</exec_depend>
+  <exec_depend>python_qt_binding</exec_depend>
   <depend>tf</depend>
   <!-- The export tag contains other, unspecified, tags -->
   <export>

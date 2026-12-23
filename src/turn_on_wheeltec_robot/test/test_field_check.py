@@ -10,6 +10,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 
 class StopReport(unittest.TestCase):
+    def test_can_recovery_trace_retains_original_usb_error(self):
+        from field_check import merge_evidence
+        report = dict(start_unix_s=1., end_unix_s=3., timeline=[])
+        with tempfile.TemporaryDirectory() as folder:
+            trace = Path(folder)/'exit.jsonl'
+            trace.write_text(json.dumps(dict(event='can_lost', unix_s=2., session_id='old',
+                                             error='Tx URB aborted (-32)', recovery_state='waiting')))
+            merge_evidence(report, None, trace)
+        self.assertEqual(report['timeline'][0][2]['error'], 'Tx URB aborted (-32)')
+        self.assertEqual(report['timeline'][0][2]['recovery_state'], 'waiting')
+
     def test_align_lb_usb_loss_can_and_exit_without_inferring_cause(self):
         from field_check import summarize, merge_evidence
         def joy(t, lb):

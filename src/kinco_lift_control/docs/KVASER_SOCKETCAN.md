@@ -1,5 +1,38 @@
 # Kvaser兼容转换器接入Jetson（2026-10-19）
 
+## 2026-12-22 CAN 会话失效与 USB 整改
+
+现场日志记录 Kvaser 位于 `1-2.2.4`，Flydigi 接收器位于 `1-2.2.3.4`。二者共享 `1-2.2` 子树。15:45 出现 Kvaser TX URB -32，后续同树 cp210x 也出现 URB -32。16:02 虚拟重插时 USB 配置请求返回 -110，最终实际物理拔插后恢复。Linux USB 错误码说明这些是 USB 传输异常与超时，单靠错误码无法区分固件、线缆、Hub 或供电原因。[Linux USB 错误码](https://docs.kernel.org/6.18/driver-api/usb/error-codes.html)
+
+### 软件优先的现场验证顺序
+
+按用户确认的顺序，先部署和验证软件复联功能，保留目前的 USB 插口作为对照基线。整机停稳且升降柱具备可靠支撑时，验证 CAN 断开、退避、链路恢复、新会话及重新 RB 授权。软件验证通过后，再进行下面的 USB 分线及稳定性复测。
+
+### 后续硬件整改与确认
+
+1. 在整机已停止且升降柱具有可靠支撑的情况下，将 Kvaser USB 插到 Jetson 的另一个独立上游端口，手柄接收器留在原 Hub。底盘 CP210x 串口也优先避开存在反复断连的手柄 Hub。不同下游插口仍可能共享同一上游 Hub，须核对实际路径。
+2. 在 Jetson 的工作区执行以下只读检查。诊断程序直接报告 can0 对应的 USB 路径、共享 Hub、运行时电源状态及近期开断事件。
+
+   ```bash
+   cd ~/wheeltec_robot
+   lsusb -t
+   python3 src/kinco_lift_control/scripts/diagnose_can.py --interface can0 --recent-events
+   ip -details -statistics link show can0
+   ```
+
+3. 先在停稳态观察并执行手柄连接、断开、重连测试，记录内核错误及 `/lift/status`。分线完成的判据是 USB 上游路径分离，反复连接手柄时 Kvaser 和底盘串口保持正常收发。若 Kvaser 独立接入后仍有 -32/-110，检查其数据线、供电及兼容适配器固件/驱动，联系供应商核对 Linux ARM64 支持。
+
+### 软件恢复行为
+
+- CAN 启动自检新增独占只读 SDO 探测。有 `can0` 且处于 UP 状态时，仍须取得 FD125 实际响应。
+- 运行中遇到 USB/SocketCAN 发送失败、接收错误或 SDO 超时，原会话立即失效，撤销底盘许可、升降授权和参考，并尽力停车。底盘及升降服务保留。旧状态字只作为历史值，`feedback_valid=false`、`drive_enabled=null` 表示实际反馈未知。
+- 软件每隔 1、2、4、8、16、30 秒退避探测。新 SocketCAN 套接字沿用独占锁，丢弃旧接收队列，等待旧 SDO 回复静默后验证新反馈。对于本进程此前接管的轴，如果复联后仍使能或未停稳，只补发原快速停止指令并等待实际失能停稳。新会话号撤销全部旧运动状态。
+- 链路恢复后 `connected=true`、`can_reconnect_pending=true`。已压下限位且停稳、失能、无驱动故障和标定核验通过时，重新按 RB 或启动一次 `quick_home.launch` 可确认新参考并执行新操作。悬空参考丢失需重新取得可信的物理参考。驱动器真实故障需要明确排查及人工复位。
+- 如果 USB 设备配置仍超时，程序继续退避并保持运动锁定。Linux 的 CAN `restart-ms` 仅针对 CAN 控制器 bus-off，无法恢复 USB 设备配置超时。[Linux SocketCAN 文档](https://docs.kernel.org/networking/can.html)
+- 每次丢链/复联尝试及新会话记录到服务账户的 `~/.ros/log/phm_lift/exit.jsonl`（设置 ROS_LOG_DIR 时使用其下 phm_lift）。配合 `field_check.py record --kernel` 与 `audit --exit-log` 对齐内核事件。
+
+若复联后仍有驱动器 `2602=0x1000` 等错误字，先确认实际停稳、失能及机械条件，再通过原有故障复位流程处理。不要反复在运动中执行 USB unbind/bind、网卡 down/up 或整个 Hub 重启。物理链路恢复后，正常情况下无需再次重启整套 ROS 服务。
+
 当前程序使用通用SocketCAN，不能仅凭商品写Kvaser就推断使用Windows DLL，
 也不需要为了商品名字改写FD125的CANopen运动报文。
 

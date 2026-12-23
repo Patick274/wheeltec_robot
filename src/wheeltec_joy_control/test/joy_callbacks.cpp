@@ -41,6 +41,7 @@ using SteadyTime=Time; using WallTime=Time;
 }
 namespace std_msgs { struct Time {ros::Time data{0};}; }
 static double keyboard_permit=-1;
+static int joy_intents=0;
 namespace sensor_msgs {
 struct Joy {
   using ConstPtr=std::shared_ptr<const Joy>;
@@ -64,7 +65,10 @@ struct Subscriber {};
 struct Publisher {
   std::string name;
   void publish(std_msgs::String v){std::lock_guard<std::mutex> lock(mock_mutex); result=v.data; events.push_back(v.data);}
-  void publish(std_msgs::Time v){if(name=="/manual/keyboard_permit") keyboard_permit=v.data.toSec();}
+  void publish(std_msgs::Time v){
+    if(name=="/manual/keyboard_permit") keyboard_permit=v.data.toSec();
+    if(name=="/manual/joy_intent") ++joy_intents;
+  }
   void publish(geometry_msgs::Twist v){speed=v.linear.x; angz=v.angular.z; liny=v.linear.y;}
   void publish(std_msgs::Int8 v){direction=v.data; if(!v.data) ++neutrals;}
 };
@@ -141,6 +145,17 @@ int main(int argc,char** argv) {
   const std::string CONFIRM="/lift/confirm_keyboard_coordinates";
   const std::string ENABLE="/lift/enable_keyboard";
   const std::string STOP="/lift/keyboard_stop";
+  if(name=="nav_takeover"){
+    frame(); clock_s+=.25; frame();
+    if(joy_intents!=0) return 1;
+    msg.axes[1]=1; frame();  // 未武装推杆也应接管自主导航。
+    if(joy_intents!=1) return 2;
+    msg.axes[1]=0; frame();
+    msg.buttons[5]=1; frame();
+    if(joy_intents!=2) return 3;
+    msg.buttons[5]=0; msg.buttons[4]=1; frame();
+    return joy_intents!=3;
+  }
   if(name=="ownership"){
     tick();
     if(keyboard_permit!=0) return 1;

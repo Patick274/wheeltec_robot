@@ -7,6 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import outdoor_guard
+from test_outdoor_guard import lift_status, odometry
 
 
 def twist(x=0.):
@@ -29,8 +30,8 @@ class CallbackTests(unittest.TestCase):
         def subscribe(key, typ, fn, queue_size, callback_args=None):
             self.sub[key] = fn if callback_args is None else lambda m: fn(m, callback_args)
         ros.Subscriber.side_effect = subscribe
-        modules = {'rospy':ros, 'sensor_msgs.msg':Mock(), 'std_msgs.msg':Mock(),
-                   'geometry_msgs.msg':NS(Twist=twist), 'actionlib_msgs.msg':Mock(),
+        modules = {'rospy':ros, 'sensor_msgs.msg':Mock(), 'std_msgs.msg':Mock(), 'nav_msgs.msg':Mock(),
+                   'geometry_msgs.msg':NS(Twist=twist,PoseWithCovarianceStamped=object), 'actionlib_msgs.msg':Mock(),
                    'std_srvs.srv':NS(SetBool=object,SetBoolResponse=lambda ok, reason:ok)}
         modules['actionlib_msgs.msg'].GoalStatus = NS(ACTIVE=1,PREEMPTING=6,RECALLING=7,PENDING=0)
         clock = patch.object(outdoor_guard, 'time', NS(monotonic=lambda:self.t))
@@ -42,6 +43,8 @@ class CallbackTests(unittest.TestCase):
         self.cancel = self.pub['/move_base/cancel'].publish
         self.scan()
         self.status([])
+        self.sub['/odom'](odometry(self.t))
+        self.sub['/lift/status'](NS(data=lift_status()))
         self.t += .02
         self.assertTrue(self.srv['~arm_navigation'](NS(data=True)))
         self.t += .02
@@ -78,4 +81,22 @@ class CallbackTests(unittest.TestCase):
         self.t += .02
         self.status([NS(status=1,goal_id=NS(id='g1',stamp=stamp(10.04))),
                      NS(status=0,goal_id=NS(id='g2',stamp=stamp(self.t)))])
+        self.verify_stop()
+
+    def test_joy_button_intent_emits_zero_and_cancel(self):
+        self.sub['/manual/joy_intent'](NS(data=stamp(self.t)))
+        self.verify_stop()
+
+    def test_can_loss_emits_zero_and_cancel(self):
+        self.sub['/lift/status'](NS(data=lift_status(connected=False, feedback_valid=False)))
+        self.verify_stop()
+
+    def test_initial_pose_change_cancels_active_goal(self):
+        self.sub['/initialpose'](NS())
+        self.verify_stop()
+
+    def test_differential_drive_rejects_lateral_command(self):
+        msg = twist(.1)
+        msg.linear.y = .01
+        self.sub['/cmd_vel_planned'](msg)
         self.verify_stop()

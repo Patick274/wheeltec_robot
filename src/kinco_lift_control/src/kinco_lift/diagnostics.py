@@ -2,6 +2,7 @@
 import json
 import pathlib
 import platform
+import re
 import subprocess
 
 
@@ -63,12 +64,69 @@ def usb_inventory(root='/sys/bus/usb/devices'):
                     drivers.add(driver.resolve().name)
             except OSError:
                 pass
-        devices.append(dict(vid=vid, pid=pid, manufacturer=read('manufacturer'),
-                            product=read('product'), drivers=sorted(drivers)))
+        devices.append(dict(path=path.name, vid=vid, pid=pid, manufacturer=read('manufacturer'),
+                            product=read('product'), drivers=sorted(drivers),
+                            power_control=read('power/control'), runtime_status=read('power/runtime_status')))
     return devices
 
 
-def collect_report(interface='can0'):
+def common_usb_hub(first, second):
+    """Linux USB端口路径的最长共同上游端口。只返回真正共享的外置端口子树。"""
+    a = re.fullmatch(r'(\d+)-(\d+(?:\.\d+)*)', first or '')
+    b = re.fullmatch(r'(\d+)-(\d+(?:\.\d+)*)', second or '')
+    if not a or not b or a.group(1) != b.group(1):
+        return None
+    shared = []
+    for left, right in zip(a.group(2).split('.'), b.group(2).split('.')):
+        if left != right:
+            break
+        shared.append(left)
+    return a.group(1) + '-' + '.'.join(shared) if shared else None
+
+
+def can_usb_path(interface, root='/sys/class/net'):
+    """从真实网卡设备symlink定位USB路径，不硬编码现场当前插槽。"""
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+', interface):
+        return None
+    try:
+        parts = (pathlib.Path(root) / interface / 'device').resolve(strict=True).parts
+    except OSError:
+        return None
+    for part in reversed(parts):
+        name = part.split(':', 1)[0]
+        if re.fullmatch(r'\d+-\d+(?:\.\d+)*', name):
+            return name
+    return None
+
+
+def gamepad_topology(devices, adapter_path):
+    matches = []
+    for device in devices:
+        if 'xpad' in device.get('drivers', []) or (device.get('vid'), device.get('pid')) == ('045e', '028e'):
+            path = device.get('path')
+            matches.append(dict(gamepad_path=path, shared_hub=common_usb_hub(adapter_path, path)))
+    return matches
+
+
+def recent_usb_errors(interface, adapter_path, gamepads):
+    """只读取journal的近期错误/重连消息，不输出主机标识或设备序列号。"""
+    result = run_command(['journalctl', '-n', '300', '-o', 'json', '--no-pager', '_TRANSPORT=kernel'])
+    paths = [path for path in [adapter_path] + [x['gamepad_path'] for x in gamepads] if path]
+    events = []
+    for line in result['stdout'].splitlines():
+        try:
+            row = json.loads(line)
+            message = str(row['MESSAGE'])
+            if (any(token in message for token in ['kvaser_usb', 'xpad', interface, *paths])
+                    and any(token in message.lower() for token in ('urb', 'error', 'disconnect', 'timeout',
+                                                                   'reset', 'failed', 'bus-off'))):
+                events.append(dict(timestamp_us=row.get('__REALTIME_TIMESTAMP'), message=message))
+        except (KeyError, ValueError, TypeError):
+            continue
+    return dict(events=events[-40:], error=result['stderr'], returncode=result['returncode'])
+
+
+def collect_report(interface='can0', recent_events=False):
     report = dict(system=platform.system(), machine=platform.machine(),
                   kernel=platform.release(), requested_interface=interface,
                   read_only=True, can_frames_sent=0)
@@ -76,6 +134,11 @@ def collect_report(interface='can0'):
         report.update(ready=False, reason='此工具应在Jetson/Linux运行;Windows不能验证SocketCAN.')
         return report
     report['usb_devices'] = usb_inventory()
+    report['can_usb_path'] = can_usb_path(interface)
+    report['gamepad_topology'] = gamepad_topology(report['usb_devices'], report['can_usb_path'])
+    if recent_events:
+        report['recent_usb_errors'] = recent_usb_errors(
+            interface, report['can_usb_path'], report['gamepad_topology'])
     ip = run_command(['ip', '-json', '-details', '-statistics', 'link', 'show'])
     report['ip_error'] = ip['stderr']
     try:
@@ -107,9 +170,27 @@ def print_report(report):
     print('检查方式:只读;未加载模块,未修改网卡,未发送CAN帧.')
     print('接口:' + report['requested_interface'])
     for device in report.get('usb_devices', []):
-        print('USB {}:{} {} {};驱动={}'.format(
+        print('USB {} {}:{} {} {};驱动={}'.format(
+            device.get('path', '?'),
             device['vid'], device['pid'], device['manufacturer'], device['product'],
             ','.join(device['drivers']) or '未绑定/未知'))
+    if report.get('can_usb_path'):
+        print('CAN适配器 USB端口: ' + report['can_usb_path'])
+    for item in report.get('gamepad_topology', []):
+        if item['shared_hub']:
+            print('USB拓扑风险: 手柄 {} 与CAN适配器共享 {} 子树，建议改用独立根端口。'.format(
+                item['gamepad_path'], item['shared_hub']))
+        elif report.get('can_usb_path'):
+            print('手柄 {} 与CAN适配器未识别到共同外接Hub，仍需核对根端口和供电。'.format(item['gamepad_path']))
+    if report.get('gamepad_topology') and not report.get('can_usb_path'):
+        print('当前无法定位CAN适配器的USB端口，不能判断是否已分线。')
+    journal = report.get('recent_usb_errors')
+    if journal is not None:
+        print('近期USB/CAN错误或断连事件数: {}'.format(len(journal['events'])))
+        for event in journal['events']:
+            print('{} {}'.format(event['timestamp_us'], event['message']))
+        if journal['error']:
+            print('journalctl: ' + journal['error'])
     print('CAN接口列表:' + (', '.join(x['ifname'] for x in report.get('can_interfaces', [])) or '未发现'))
     for name, module in report.get('kernel_modules', {}).items():
         print('模块 {}:loaded={},modinfo={}'.format(name, module['loaded'], module['modinfo_available']))

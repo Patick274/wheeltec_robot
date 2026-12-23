@@ -48,7 +48,8 @@ static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
   scan_msg.angle_max = angle_max;
   scan_msg.angle_increment = angle_increment;
   scan_msg.scan_time = (msg1.scan_time > 0) ? msg1.scan_time : 0.05;  // 一圈的时间,约 0.05s@20Hz
-  scan_msg.time_increment = scan_msg.scan_time / (double)(node_count - 1);
+  // 两路数据已旋转、投影、取近点，融合数组不存在逐角度连续采样的时间顺序。
+  scan_msg.time_increment = 0;
   scan_msg.range_min = std::min(msg1.range_min, msg2.range_min);
   scan_msg.range_max = std::max(msg1.range_max, msg2.range_max);
   scan_msg.ranges.assign(node_count, std::numeric_limits<float>::infinity());
@@ -68,6 +69,9 @@ static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
       double range = hypot(px, py);
       double ang = atan2(py, px);
       int idx = (int)round((ang - angle_min) / angle_increment);
+      if (idx == (int)node_count &&
+          std::abs(node_count * angle_increment - 2*M_PI) < std::abs(angle_increment))
+        idx = 0;
       if (idx >= 0 && idx < (int)node_count && range < scan_msg.ranges[idx]) {
         scan_msg.ranges[idx] = (float)range;
         scan_msg.intensities[idx] = i < scan.intensities.size() ? scan.intensities[i] : 0.0f;
@@ -81,17 +85,28 @@ static void fuseAndPublish(const sensor_msgs::LaserScan &msg1,
   g_pub.publish(scan_msg);
 }
 
+static void tryFuse()
+{
+  if (!g_have_scan1 || !g_have_scan2) return;
+  const double first = g_scan1.header.stamp.toSec();
+  const double second = g_scan2.header.stamp.toSec();
+  // 不把相隔超过一圈(约10Hz)的两侧点云当作同一时刻的障碍物。
+  if (first <= 0 || second <= 0 || std::abs(first - second) > 0.10) {
+    if (first <= second) g_have_scan1 = false;
+    if (second <= first) g_have_scan2 = false;
+    return;
+  }
+  g_have_scan1 = g_have_scan2 = false;
+  fuseAndPublish(g_scan1, g_scan2);
+}
+
 static void scan1Cb(const sensor_msgs::LaserScan::ConstPtr &msg)
 {
   boost::lock_guard<boost::mutex> lock(g_mutex);
   if (!g_scan1.ranges.empty() && msg->header.stamp <= g_scan1.header.stamp) return;
   g_scan1 = *msg;
   g_have_scan1 = true;
-  if (g_have_scan2)
-  {
-    g_have_scan1 = g_have_scan2 = false;
-    fuseAndPublish(g_scan1, g_scan2);
-  }
+  tryFuse();
 }
 
 static void scan2Cb(const sensor_msgs::LaserScan::ConstPtr &msg)
@@ -100,11 +115,7 @@ static void scan2Cb(const sensor_msgs::LaserScan::ConstPtr &msg)
   if (!g_scan2.ranges.empty() && msg->header.stamp <= g_scan2.header.stamp) return;
   g_scan2 = *msg;
   g_have_scan2 = true;
-  if (g_have_scan1)
-  {
-    g_have_scan1 = g_have_scan2 = false;
-    fuseAndPublish(g_scan1, g_scan2);
-  }
+  tryFuse();
 }
 
 int main(int argc, char **argv)

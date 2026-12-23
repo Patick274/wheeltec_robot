@@ -39,7 +39,7 @@ target_link_libraries(wheeltec_robot_node ${catkin_LIBRARIES})
 install(TARGETS wheeltec_robot_node RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 install(DIRECTORY launch param_common costmap_common_params map urdf configuration_files
         DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
-catkin_install_python(PROGRAMS scripts/outdoor_guard.py scripts/field_check.py
+catkin_install_python(PROGRAMS scripts/outdoor_guard.py scripts/field_check.py scripts/rviz_nav_console.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 
 # Pure C++ safety policy tests; no serial port, ROS master or motor access.

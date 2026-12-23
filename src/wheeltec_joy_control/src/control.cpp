@@ -82,6 +82,7 @@ public:
     need_buttons_ = (size_t)std::max(btn_lift_enable_, btn_lift_disable_) + 1;
 
     base_pub_ = nh_.advertise<geometry_msgs::Twist>("cmd_vel", 1);
+    joy_intent_pub_ = nh_.advertise<std_msgs::Time>("/manual/joy_intent", 1);
     lift_pub_ = nh_.advertise<std_msgs::Int8>(lift_ns_ + "/keyboard_command", 1);
     confirm_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/confirm_keyboard_coordinates");
     prepare_cli_ = nh_.serviceClient<std_srvs::Trigger>(lift_ns_ + "/prepare_manual");
@@ -394,6 +395,13 @@ private:
     input_centered_ = !off_center && !disable;
     motion_centered_ = !off_center;
     const bool rb_edge = enable && !prev_buttons_[btn_lift_enable_];
+    // 未武装或RB/LB服务执行期间，明确的人工操作仍可撤销导航授权。
+    if (enable || disable || off_center)
+    {
+      std_msgs::Time intent;
+      intent.data = joy->header.stamp;
+      joy_intent_pub_.publish(intent);
+    }
     if (action_ != Action::None)
     {
       // 按键和看门狗始终处理新帧，RPC 执行期间不发布旧运动指令。
@@ -644,7 +652,7 @@ private:
   std::string feedback_phase_;
   double feedback_at_ = -1, feedback_after_ = 0, home_deadline_ = 0;
   bool parked_ = false, pending_home_ = false, external_home_ = false;
-  ros::Publisher base_pub_, lift_pub_, keyboard_permit_, result_pub_, joy_home_lease_;
+  ros::Publisher base_pub_, lift_pub_, keyboard_permit_, result_pub_, joy_home_lease_, joy_intent_pub_;
   bool granting_keyboard_ = false;
   std::string link_state_;
   double last_frame_ = 0, handover_until_ = 0;

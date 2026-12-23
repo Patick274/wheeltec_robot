@@ -55,7 +55,7 @@ namespace ls
 class LSIOSR{
 public:
   /* 单例工厂方法: 返回全局唯一的串口对象 */
-  static LSIOSR* instance(std::string name, int speed, int fd = 0);
+  static LSIOSR* instance(std::string name, int speed, int fd = -1);
 
   ~LSIOSR();
 

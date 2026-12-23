@@ -198,3 +198,78 @@ source:
   - 在可信参考态测试无参数 quick_home。旧内核取证无效，继续验证 Kvaser 与手柄 USB 分线及设备事件。
 
 交付: 本地修改，历史现场日志与 bag 保留，未部署或运行真实设备，也未提交或推送。
+
+# ===== CAN会话失效与USB链路修复 (CODEX, 12-22下午复盘) =====
+---
+date: '2026-12-22'
+author: CODEX
+scope: CAN传输故障后的安全复联、开机收发自检及USB硬件整改诊断
+baseline: main@decf0e4
+依据:
+  - 本日日志KIMI段15:45至16:10 CAN毒化与恢复
+  - trial_12_22/E3_底盘断连3的kernel.jsonl
+  - src/kinco_lift_control/src/kinco_lift/canopen.py 与 controller.py
+
+问题复盘:
+  现场现象: >-
+    15:45:12 Kvaser 1-2.2.4 TX URB aborted (-32)，随后SDO会话持续失效；
+    15:53:30 重插同树Hub后仍未恢复，15:55:22 cp210x ttyUSB1也报URB -32；
+    16:02 unbind/bind后USB配置请求-110，物理拔插Kvaser才恢复can0。
+    15:45及16:02事件依据现场文字日志，E3原始kernel包覆盖较早的手柄反复断连与配置错误。
+  推断: >-
+    USB传输故障会让can0仍显示UP却无法完成SDO收发。Kvaser 1-2.2.4与接收器
+    1-2.2.3.4共享1-2.2上游子树，且同树串口异常，优先排查Hub、线缆、供电与兼容固件。
+    当前错误码和时序尚无法唯一确定物理根因。CAN bus-off的restart-ms策略不能修复USB配置请求超时。
+  旧软件缺陷: >-
+    首次SDO超时或OSError将SdoClient永久poisoned，后续正常指令都被拒绝，
+    原异常被重复CAN session invalid掩盖。节点不退出也不重新绑定接口，
+    物理链路恢复后仍需要重启整栈。失联时drive_enabled可能沿用最后的6041读数造成误解。
+
+修改:
+  - >-
+    SocketCan可在保留独占轴锁时关闭旧接收socket并重新绑定接口。旧SdoClient持续失效，
+    等待0.3s旧SDO应答静默后创建独立候选会话，多个已知对象只读验证。
+    首次失败1s后探测，再以2/4/8/16/30s退避。协议不匹配、SDO abort不自动复联。
+  - >-
+    CAN失效立即撤销运动及底盘许可，尽力执行原安全停车策略，清除原会话参考和目标。
+    复联时若本进程此前接管的轴仍使能或移动，只补发原快速停止，连续核验实际失能停稳。
+    未接管的外部使能不自动写入驱动器。整个ROS栈保持在线，不反复重启。
+  - >-
+    复联成功生成新session_id，can_reconnect_pending保持锁存，清除旧回位编号与底盘请求。
+    新按RB或重启quick_home时，已到可信物理下限位且驱动无故障、失能停稳才自动核验新参考、
+    解除软件复联锁并执行新请求。悬空且缺参考、真实驱动故障或重新启用未经确认均明确拒绝；
+    驱动故障仅通过原人工复位入口处理。等待中的旧会话请求不得跨会话执行。
+  - >-
+    /lift/status新增feedback_valid、can_poisoned、last_can_error、can_recovery_state、
+    can_recovery_attempts、can_recovery_detail与can_reconnect_pending。失联drive_enabled和velocity_rpm
+    置null，last_drive_enabled保留最后观察值。实际使能与软件所有权不一致时底盘许可拒绝。
+    exit.jsonl记录can_lost、can_reconnect_failed、can_reconnected及原始错误，field_check对齐时间线。
+  - >-
+    开机自检增加probe_drive.py --health独占只读FD125收发探测，兼容SocketCAN UP标志，
+    失败报告最后反馈；不依赖手柄。diagnose_can.py --recent-events输出实际USB端口路径、
+    共享上游Hub、电源运行状态和近期USB/CAN错误，供分线定位。
+
+离线验证:
+  环境: Windows Python3.11，内存CAN/ROS/socket桩，不访问实机设备。
+  kinco_lift_control: 325项，323通过，2项POSIX环境跳过，0失败。
+  field_check与底盘: 25项全部通过。
+  合计: 350项中348通过，2项待Jetson补跑，0失败。
+  覆盖: >-
+    EPIPE发送失败、缺设备、持续SDO超时、退避、独占锁保持、旧socket关闭与重新绑定、
+    旧会话不可再写、复联后只停车无旧目标重放、外部使能不接管、
+    真实驱动故障拒绝自动复位、旧参考缺失、底部RB与quick_home、协议错误禁止自动重连、
+    实际USB路径共享Hub、内核日志筛选及证据时间对齐。
+
+现场整改顺序:
+  - 用户确认先软件整改和验证，USB插口位置后续再调整。
+  - 先同步并部署新版软件，确认开机FD125只读探测成功。在当前USB拓扑下，使用lsusb -t和python3 src/kinco_lift_control/scripts/diagnose_can.py --interface can0 --recent-events记录基线。
+  - 在整机停稳且升降具有可靠支撑时，验证CAN断开、持续失联、物理链路恢复的完整流程。核对反馈失效、底盘许可撤销、复联退避、新会话和重新RB授权。
+  - 若USB配置仍报-110，软件保持等待外设恢复。待安全条件满足后物理拔插Kvaser，观察无须重启整栈的自动复联是否成功。
+  - 软件复联验证通过后，将Kvaser从共用的1-2.2子树移到独立USB上游端口，检查底盘串口位置并记录分线后的USB拓扑。
+  - 分线后复测手柄连接/断开/重连接口稳定性，比较分线前后USB错误与CAN会话失效频次。若仍复发，排查连接器、电缆、供电及兼容设备固件。
+  - 悬空且无参考时仍须取得可信下限位，真实故障保持锁存，禁止以软件猜测坐标或自动恢复旧动作。
+
+参考:
+  - https://docs.kernel.org/6.18/driver-api/usb/error-codes.html
+  - https://docs.kernel.org/networking/can.html
+交付: 本地源码及同日日志更新。真实USB分线与复联尚未重新验收，未改变FD125波特率、站号、运动标定及硬件安全回路。

@@ -42,6 +42,10 @@ class LiftNode:
         self.last_manual_input = None
         self.joy_lease_at = None
         self.joy_owned_home = False
+        self.can_retry_at = None
+        self.can_recovery_attempts = 0
+        self.can_recovery_state = 'online'
+        self.can_recovery_detail = ''
         self.cfg = LiftConfig(params)
         # update_speed_zones热更新成功后写回此yaml;缺省不持久化只告警.
         self.config_path = params.get('config_path')
@@ -109,6 +113,7 @@ class LiftNode:
             rospy.Service('~stop', Trigger, self.stop),
             rospy.Service('~reset_fault', Trigger, self.reset),
             rospy.Service('~acknowledge_home_stop', Trigger, self.acknowledge_home_stop),
+            rospy.Service('~acknowledge_can_reconnect', Trigger, self.acknowledge_can_reconnect),
             rospy.Service('~reference_here', Trigger, self.reference),
             rospy.Service('~reference_from_frame', Trigger, self.reference_from_frame),
             rospy.Service('~recover_to_lower_limit', Trigger, self.recover_to_lower_limit),
@@ -134,7 +139,7 @@ class LiftNode:
         self.dyn_zones_srv = DynServer(LiftSpeedZonesConfig, self.dyn_zones_cb, namespace='~')
         rospy.on_shutdown(self.shutdown)
         rospy.logwarn('SIMULATION: no physical CAN access.' if self.simulate else
-                      'FD125 started disabled. No automatic enable, homing or reconnect.')
+                      'FD125 started without motion authorization. CAN reconnection keeps motion locked.')
         if not self.cfg.motion_enabled:
             rospy.logwarn('READ ONLY: calibrate YAML and verify drive limits before enabling.')
 
@@ -195,6 +200,8 @@ class LiftNode:
         return bool((self.base_motion_requested or auto_fresh) and not status.get('upper_escape_phase')
                     and not status.get('recovering')
                     and status['connected'] and not status['error_status']
+                    and (status['drive_enabled'] is False or
+                         (status['drive_enabled'] is True and status['enabled']))
                     and not status['error_status2'] and not status['stop_latched']
                     and not self.parking.health_reason()
                     and abs(status['velocity_raw']) <= self.cfg.velocity_raw(self.cfg.moving_max_rpm)
@@ -207,9 +214,14 @@ class LiftNode:
         校验拒绝(LiftReject)只回绝不锁存——什么都没发生,不是故障;
         驱动器/通信/完整性异常(LiftError等)在接管过驱动器时才fail锁存.
         """
+        request_session = self.session_id
         with self.action_lock:
+            if self.session_id != request_session:
+                return False, 'CAN session changed while waiting; submit a new command.'
             if self.closing:
                 return False, 'Node shutting down.'
+            if self.axis.sdo.poisoned:
+                return False, 'CAN unavailable: ' + (self.axis.last_can_error or self.axis.sdo.poison_reason)
             try:
                 operation()
                 return True, 'Accepted. Inspect /lift/status for completion and faults.'
@@ -235,6 +247,11 @@ class LiftNode:
             ok, message = self._run(self.axis.acknowledge_home_stop)
             return TriggerResponse(ok, '回位监督停止核验 | {} | {}'.format(message, self.feedback_detail()))
 
+    def acknowledge_can_reconnect(self, req):
+        with self.action_lock:
+            ok, message = self._run(self.axis.acknowledge_can_reconnect)
+            return TriggerResponse(ok, 'CAN复联核验 | {} | {}'.format(message, self.feedback_detail()))
+
     def feedback_detail(self):
         s = self.axis.status()
         return ('session={} SW=0x{:04X} drive={} rpm={} counts={} lower={} upper={} '
@@ -248,11 +265,17 @@ class LiftNode:
         axis = self.axis
         deadline = time.monotonic() + .35
         generation = None
+        request_session = self.session_id
         stage = '检查会话'
         ready = False
 
         def advance():
             nonlocal generation, stage, ready
+            if self.session_id != request_session:
+                raise LiftReject('CAN session changed during manual preparation; press RB again.')
+            if axis.latched and axis.can_reconnect_pending:
+                stage = '核验CAN复联'
+                axis.acknowledge_can_reconnect()
             if axis.latched and axis.home_retryable:
                 stage = '核验回位监督停止'
                 axis.acknowledge_home_stop()
@@ -481,6 +504,9 @@ class LiftNode:
         base_permitted = self.base_permission(status)
         status.update(session_id=self.session_id, home_id=self.home_id,
                       interrupted_home_id=self.interrupted_home_id,
+                      can_recovery_state=self.can_recovery_state,
+                      can_recovery_attempts=self.can_recovery_attempts,
+                      can_recovery_detail=self.can_recovery_detail,
                       manual_input_recent=(self.last_manual_input is not None and
                                            time.monotonic() - self.last_manual_input < .25),
                       simulate=self.simulate, motion_allowed=self.cfg.motion_enabled,
@@ -530,13 +556,61 @@ class LiftNode:
         while not rospy.is_shutdown():
             started = time.monotonic()
             with self.action_lock:
-                try:
-                    self.axis.poll()
-                except (CanError, OSError, LiftError) as exc:
-                    self.axis.fail(exc)
-                    rospy.logerr_throttle(2.0, 'Lift stopped/locked: %s', exc)
+                self.poll_once()
                 self.publish()
             time.sleep(max(0, 1 / self.poll_hz - (time.monotonic() - started)))
+
+    def poll_once(self):
+        """单次反馈循环；CAN失效时退避探测，保留ROS/底盘互锁，不反复重启整栈。"""
+        axis = self.axis
+        if not axis.sdo.poisoned:
+            try:
+                axis.poll()
+            except (CanError, OSError, LiftError) as exc:
+                axis.fail(exc)
+                rospy.logerr_throttle(2.0, 'Lift stopped/locked: %s', exc)
+            if not axis.sdo.poisoned:
+                return
+        now = time.monotonic()
+        if self.can_recovery_state == 'online':
+            axis.fail(CanError(axis.sdo.poison_reason or 'CAN session invalid'))
+            self.base_motion_requested = self.base_auto_hold = False
+            self.base_request_id = 0
+            self.base_request_time = self.joy_lease_at = None
+            self.can_recovery_attempts = 0
+            self.can_recovery_detail = axis.last_can_error
+            self.can_recovery_state = 'waiting' if axis.sdo.reconnectable else 'protocol_blocked'
+            self.can_retry_at = now + 1 if axis.sdo.reconnectable else None
+            record('can_lost', session_id=self.session_id, error=axis.last_can_error,
+                   recovery_state=self.can_recovery_state)
+        if self.can_retry_at is None or now < self.can_retry_at:
+            return
+        self.can_recovery_attempts += 1
+        try:
+            axis.reconnect_can()
+        except (CanError, OSError, LiftError) as exc:
+            self.can_recovery_detail = str(exc)
+            delay = min(30, 2 ** min(self.can_recovery_attempts, 5))
+            self.can_retry_at = time.monotonic() + delay
+            record('can_reconnect_failed', session_id=self.session_id, attempt=self.can_recovery_attempts,
+                   error=str(exc), retry_s=delay)
+            rospy.logwarn('CAN reconnect attempt %d failed: %s; retry in %ds',
+                          self.can_recovery_attempts, exc, delay)
+            return
+        previous = self.session_id
+        self.session_id = uuid.uuid4().hex
+        self.home_id = self.interrupted_home_id = None
+        self.joy_owned_home = False
+        self.base_motion_requested = self.base_auto_hold = False
+        self.base_request_id = 0
+        self.base_request_time = self.joy_lease_at = None
+        self.can_retry_at = None
+        self.can_recovery_state = 'online'
+        self.can_recovery_detail = axis.last_error
+        record('can_reconnected', session_id=self.session_id, previous_session_id=previous,
+               attempt=self.can_recovery_attempts, statusword=axis.word,
+               position=axis.position, error_status=axis.error_status, error_status2=axis.error_status2)
+        rospy.logwarn('CAN session recovered. New session %s; inspect feedback and re-arm explicitly.', self.session_id)
 
     def shutdown(self):
         """防止ROS重复调用退出回调;退出前请求停机并释放CAN资源.

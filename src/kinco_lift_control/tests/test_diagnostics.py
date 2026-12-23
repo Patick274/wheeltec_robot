@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
-from kinco_lift.diagnostics import collect_report, inspect_link
+from kinco_lift.diagnostics import collect_report, inspect_link, common_usb_hub, gamepad_topology, recent_usb_errors
 
 
 def can_link():
@@ -49,6 +49,31 @@ class DiagnosticTests(unittest.TestCase):
         link = can_link()
         del link['linkinfo']['info_data']['state']
         self.assertFalse(inspect_link(link)['ready'])
+
+    def test_shared_hub_path_from_actual_field_topology(self):
+        self.assertEqual(common_usb_hub('1-2.2.4', '1-2.2.3.4'), '1-2.2')
+        self.assertIsNone(common_usb_hub('1-2.2.4', '1-3'))
+        self.assertIsNone(common_usb_hub('1-2.2.4', '2-2.2.4'))
+        self.assertIsNone(common_usb_hub('1-2.2.4', None))
+        devices = [dict(path='1-2.2.3.4', drivers=['xpad'], vid='045e', pid='028e'),
+                   dict(path='1-2.2.4', drivers=['kvaser_usb'])]
+        self.assertEqual(gamepad_topology(devices, '1-2.2.4'),
+                         [dict(gamepad_path='1-2.2.3.4', shared_hub='1-2.2')])
+
+    def test_recent_kernel_errors_keep_only_related_events(self):
+        import json
+        raw = '\n'.join(json.dumps({'MESSAGE': message, '__REALTIME_TIMESTAMP': '1234',
+                                    '_MACHINE_ID': 'private'}) for message in (
+            'kvaser_usb 1-2.2.4 can0: Tx URB aborted (-32)',
+            'usb 1-2.2.4: cannot set config error -110',
+            'usb 1-2.2.3.4: USB disconnect',
+            'unrelated disk error'))
+        with patch('kinco_lift.diagnostics.run_command',
+                   return_value=dict(returncode=0, stdout=raw, stderr='')) as run:
+            report = recent_usb_errors('can0', '1-2.2.4', [{'gamepad_path': '1-2.2.3.4'}])
+        self.assertEqual(len(report['events']), 3)
+        self.assertTrue(all(set(row) == {'timestamp_us', 'message'} for row in report['events']))
+        self.assertIn('_TRANSPORT=kernel', run.call_args.args[0])
 
     def test_non_linux_never_runs_commands(self):
         with patch('kinco_lift.diagnostics.platform.system', return_value='Windows'), patch(

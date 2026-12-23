@@ -10,8 +10,10 @@
 @v1.0           21-2-4      yao          new
 *******************************************************/
 #include "lsm10_v2/lsm10.h"
+#include "lsm10_v2/scan_packet.h"
 #include <stdio.h>
 #include <signal.h>
+#include <limits>
 #include<lsm10_v2/difop.h>
 
 namespace ls{
@@ -70,20 +72,19 @@ LSM10::~LSM10()
   /* 先停发布线程 */
   pubscan_thread_->interrupt();   // 打断可能阻塞在条件变量上的线程
   pubscan_thread_->join();        // 等待线程结束
-  pubscan_thread_ = NULL;
   delete pubscan_thread_;
+  pubscan_thread_ = NULL;
 
   /* 再停接收线程 */
   recv_thread_->interrupt();
   recv_thread_->join();
 
-  recv_thread_ = NULL;
   delete recv_thread_;
+  recv_thread_ = NULL;
 
   /* 关闭串口 */
   serial_->close();
   serial_ = NULL;
-  delete serial_;
   printf("end LSM10::~LSM10()\n");
 }
 
@@ -110,8 +111,7 @@ void LSM10::initParam()
 
   is_shutdown_ = false;
 
-  data_len_ = 180;            // 接收缓冲区大小(字节), 大于一帧报文, 留有余量
-  points_size_ = 360 * 42 / 15;   // 一圈的总点数 = 360° / (15°/42点) = 1008 点
+  points_size_ = samples_per_scan;
   scan_points_.resize(points_size_);  // 预分配存放一圈点云的数组
 }
 
@@ -162,270 +162,128 @@ double LSM10::getRPM()
  */
 void LSM10::recvThread()
 {
-  char * packet_bytes = new char[data_len_];   // 接收缓冲区
-  int idx = 0;                                 // 当前这一圈已经累积的点数(下标)
-  double degree;                               // 当前帧的起始角度
-  double last_degree = 0;                      // 上一帧的起始角度, 用于判断是否回绕
+  char bytes[packet_size];
+  PacketStream stream;
+  DistancePacket packet;
+  double last_degree = -1;
+  bool cycle_has_gap = false;
+  ros::Time cycle_start;
+  ros::SteadyTime last_read;
 
-  boost::posix_time::ptime t1,t2;              // 记录一圈开始/结束的时间, 用于算转速
-  t1 = boost::posix_time::microsec_clock::universal_time();
-
-  while(!is_shutdown_&&ros::ok()){
-
-    /* 每次读 90 字节(恰好一帧报文的大小) */
-    int count = serial_->read(packet_bytes, 90);
-
-    /* 逐字节扫描, 寻找帧头 0xA5 0x5A */
-    for (int i = 0; i < count; i++)
-    {
-        int k = packet_bytes[i];
-        k < 0 ? k += 256 : k;                 // char 是有符号的, 转成 0~255 的无符号值
-        int y = packet_bytes[i + 1];
-        y < 0 ? y += 256 : y;
-
-        int k_1 = packet_bytes[i + 2];
-        k_1 < 0 ? k_1 += 256 : k_1;
-        int y_1 = packet_bytes[i + 3];
-        y_1 < 0 ? y_1 += 256 : y_1;
-
-        if (k == 0xA5 && y == 0x5A)           // 命中"距离数据包"帧头
-        {
-            if(i != 0)
-            {
-                /* 帧头不在缓冲区起始位置, 说明前面有偏移/残留字节,
-                 * 再读 i 个字节以补齐一帧(用于数据流重新对齐) */
-                serial_->read(packet_bytes + 90 - i, i);
-            }
-
-            /* 解析起始角度: 2 字节, 高字节*256+低字节, 再除以 100 得到度 */
-            int s = packet_bytes[i + 2];
-            s < 0 ? s += 256 : s;
-            int z = packet_bytes[i + 3];
-            z < 0 ? z += 256 : z;
-
-            boost::unique_lock<boost::mutex> lock(mutex_);
-
-            //if ((s * 256 + z) / 100.f > 360)
-            //	degree = 0;
-            //else
-                degree = (s * 256 + z) / 100.f;
-
-            /* 解析并发布转速信息 */
-            lsm10_v2::difopPtr Difop_data = lsm10_v2::difopPtr(
-                        new lsm10_v2::difop());
-            s = packet_bytes[i + 4];
-            s < 0 ? s += 256 : s;
-            z = packet_bytes[i + 5];
-            z < 0 ? z += 256 : z;
-
-            /* 2500000 是标定常数, 除以这个值得到转速 */
-            Difop_data->MotorSpeed = float(2500000.0 / (s * 256 + z));
-
-            device_pub.publish(Difop_data);
-
-            /* 解析 42 个距离点 */
-            int invalidValue = 0;             // 统计无效点(值为 0xFFFF)的个数
-            for (size_t num = 2; num < 86; num+=2)
-            {
-                int s = packet_bytes[i + num + 4];
-                s < 0 ? s += 256 : s;
-                int z = packet_bytes[i + num + 5];
-                z < 0 ? z += 256 : z;
-
-                if ((s * 256 + z) != 0xFFFF)  // 有效点
-                {
-                    if (idx >= points_size_)
-                        break;  // 丢包导致角度回绕包丢失时, 防止数组越界写
-                    scan_points_[idx].range = double(s * 256 + (z)) / 1000.f;  // 距离: 毫米 -> 米
-                    scan_points_[idx].intensity = 0;                            // 强度暂未使用, 置 0
-                    idx++;
-                }
-                else
-                {
-                    invalidValue++;           // 该点无回波, 记为无效
-                }
-            }
-
-            /* 上面统计的是"无效点"个数, 这里反算出"有效点"个数 */
-            invalidValue = 42 - invalidValue;
-
-            /* 给有效点分配角度:
-             * 每个点在其 15° 扇区内均匀分布, 步长 = 15° / 有效点数 */
-            for (size_t i = 0; i < invalidValue; i++)
-            {
-                if ((degree + (15.0 / invalidValue * i)) > 360)
-                    /* 角度越过 360° 时回绕到 0° 起 */
-                    scan_points_[idx-invalidValue+i].degree = degree + (15.0 / invalidValue * i) - 360;
-                else
-                    scan_points_[idx-invalidValue+i].degree = degree + (15.0 / invalidValue * i);
-            }
-
-            lock.unlock();
-
-            /* 判断是否完成一整圈: 起始角度突然变小(从 ~360° 跳回 ~0°)即为回绕 */
-            if (degree < last_degree)
-            {
-                idx = 0;   // 新一轮开始, 重置计数
-
-                /* 计算实测转速: 一圈耗时(微秒) -> 转/秒 */
-                t2 = boost::posix_time::microsec_clock::universal_time();
-                boost::posix_time::millisec_posix_time_system_config::time_duration_type t_elapse;
-                t_elapse = t2 - t1;
-                real_rpm_ = 1000000.0 / t_elapse.ticks();   // 1e6 / 圈耗时(微秒) = 圈/秒
-                t1 = t2;   // 记录新一轮的起始时间
-
-                boost::unique_lock<boost::mutex> lock(mutex_);
-                /* 把刚收齐的这一圈数据备份出来, 供发布线程使用 */
-                scan_points_bak_.resize(scan_points_.size());
-                scan_points_bak_.assign(scan_points_.begin(), scan_points_.end());
-                /* 清空当前数组, 准备接收下一圈 */
-                for(int k=0; k<scan_points_.size(); k++)
-                {
-                    scan_points_[k].range = 0;
-                    scan_points_[k].degree = 0;
-                }
-                pre_time_ = time_;   // 这一圈结束时间 -> 作为上一圈的时间戳
-                lock.unlock();
-
-                pubscan_cond_.notify_one();   // 唤醒发布线程, 让它把这一圈发出去
-                time_ = ros::Time::now();
-            }
-
-            last_degree = degree;   // 记录本帧角度, 供下一帧判断回绕
-        }
-        else if (k == 0xA5 && y == 0xFF && k_1 == 00 && y_1 == 0x5A)
-        {
-            /* 命中"设备信息包"帧头(0xA5 0xFF 0x00 0x5A)
-             * 该包包含温度,高压,转速等信息, 此处暂未启用, 保留示例代码 */
-            /*lsm10_v2::difopPtr Difop_data = lsm10_v2::difopPtr(
-                        new lsm10_v2::difop());
-
-            //温度
-            int s = packet_bytes[i + 12];
-            s < 0 ? s += 256 : s;
-            int z = packet_bytes[i + 13];
-            z < 0 ? z += 256 : z;
-            Difop_data->Temperature = (float(s * 256 + z) / 4096 * 330 - 50);
-
-            //高压
-            s = packet_bytes[i + 14];
-            s < 0 ? s += 256 : s;
-            z = packet_bytes[i + 15];
-            z < 0 ? z += 256 : z;
-            Difop_data->HighPressure = (float(s * 256 + z) / 4096 * 3.3 * 101);
-
-            //转速
-            s = packet_bytes[i + 16];
-            s < 0 ? s += 256 : s;
-            z = packet_bytes[i + 17];
-            z < 0 ? z += 256 : z;
-            Difop_data->MotorSpeed = (float(1000000 / (s * 256 + z) / 24));
-
-            device_pub.publish(Difop_data);*/
-        }
+  while (!is_shutdown_ && ros::ok()) {
+    const int count = serial_->read(bytes, packet_size);
+    if (count <= 0) {
+      ros::WallDuration(0.01).sleep();
+      continue;
     }
-  }
-  if (packet_bytes)
-  {
-    delete[] packet_bytes;
-    packet_bytes = NULL;
+    const ros::SteadyTime now_steady = ros::SteadyTime::now();
+    if (!last_read.isZero() && (now_steady - last_read).toSec() > 0.30) {
+      // 断流前残留的半帧和半圈不得与恢复后的数据拼接。
+      stream = PacketStream();
+      last_degree = -1;
+      cycle_has_gap = false;
+      cycle_start = ros::Time();
+      std::fill(scan_points_.begin(), scan_points_.end(), ScanPoint{});
+    }
+    last_read = now_steady;
+    stream.append(bytes, count);
+    while (stream.next(packet)) {
+      const double degree = word(packet, 2) / 100.0;
+      if (last_degree >= 0 && degree < last_degree && last_degree - degree < 180)
+        continue;  // 小幅逆序为异常报文，不能作为新一圈。
+      const bool skipped = last_degree >= 0 &&
+          std::fmod(degree - last_degree + 360.0, 360.0) > 22.5;
+      if (skipped) cycle_has_gap = true;  // 单包覆盖15度，跳过一包会留下未观测扇区。
+      const ros::Time stamp = ros::Time::now();
+      if (last_degree >= 0 && last_degree - degree >= 180) {
+        // 先封存完整的上一圈，再将当前报文写入新一圈。
+        if (!cycle_has_gap && !cycle_start.isZero() && stamp > cycle_start) {
+          boost::unique_lock<boost::mutex> lock(mutex_);
+          scan_points_bak_ = scan_points_;
+          pre_time_ = cycle_start;
+          time_ = stamp;
+          real_rpm_ = 1.0 / (stamp - cycle_start).toSec();
+          ++scan_generation_;
+          pubscan_cond_.notify_one();
+        }
+        std::fill(scan_points_.begin(), scan_points_.end(), ScanPoint{});
+        cycle_start = stamp;
+        cycle_has_gap = skipped;  // 跨越零度的缺包也可能属于下一圈。
+      }
+      last_degree = degree;
+
+      lsm10_v2::difopPtr info(new lsm10_v2::difop());
+      info->MotorSpeed = 2500000.0 / word(packet, 4);
+      device_pub.publish(info);
+      for (int sample = 0; sample < samples_per_packet; ++sample) {
+        const unsigned distance_mm = word(packet, 6 + 2 * sample);
+        const int index = scan_index(degree, sample);
+        ScanPoint& point = scan_points_[index];
+        point.degree = std::fmod(degree + 15.0 * sample / samples_per_packet, 360.0);
+        point.range = distance_mm == 0xFFFF ? 0.0 : distance_mm / 1000.0;
+        point.intensity = 0;
+      }
+    }
   }
 }
 
-/*
- * 发布线程: 等待接收线程收齐一圈数据后, 组装并发布 LaserScan 消息
- */
+/* 发布已封存的新一圈，条件变量和代际编号使用同一把锁。 */
 void LSM10::pubScanThread()
 {
-  bool wait_for_wake = true;   // 是否需要等待唤醒
-  boost::unique_lock<boost::mutex> lock(pubscan_mutex_);
-
-  while (ros::ok() && !is_shutdown_)
-  {
-    while (wait_for_wake)
-    {
-      pubscan_cond_.wait(lock);   // 阻塞等待接收线程的 notify 唤醒
-      wait_for_wake = false;
-    }
-
+  unsigned long observed = 0;
+  while (ros::ok() && !is_shutdown_) {
     std::vector<ScanPoint> points;
     ros::Time start_time;
     float scan_time;
-    this->getScan(points, start_time, scan_time);  // 取一圈数据
-    int count = points.size();
-    if (count <= 0)
     {
-      wait_for_wake = true;   // 数据为空则继续等, 避免忙等占满 CPU
-      continue;
+      boost::unique_lock<boost::mutex> lock(mutex_);
+      while (scan_generation_ == observed && !is_shutdown_)
+        pubscan_cond_.wait(lock);
+      if (is_shutdown_) return;
+      observed = scan_generation_;
+      points = scan_points_bak_;
+      start_time = pre_time_;
+      scan_time = (time_ - pre_time_).toSec();
     }
+    const int count = points.size();
+    if (count != samples_per_scan || !std::isfinite(scan_time) || scan_time <= 0)
+      continue;
 
-    /* 构造 LaserScan 消息 */
     sensor_msgs::LaserScan msg;
     msg.header.frame_id = frame_id_;
     msg.header.stamp = start_time;
-    msg.angle_min = -M_PI;        // 起始角度 -180°
-    msg.angle_max = M_PI;         // 结束角度 180°
-    msg.angle_increment = (msg.angle_max - msg.angle_min) / count;  // 相邻点角间距
-    msg.range_min = 0.02;         // 最近有效距离(米)
-    msg.range_max = 50;           // 最远有效距离(米)
-    msg.ranges.resize(count);
-    msg.intensities.resize(count);
-    msg.scan_time = scan_time;                              // 一圈耗时
-    msg.time_increment = scan_time / (double)(count - 1);   // 相邻点时间间隔
-
-    /* 先把所有点初始化为"无穷远"(无有效回波) */
-    for(int k=0; k<count; k++)
-    {
-        msg.ranges[k] = std::numeric_limits<float>::infinity();
-        msg.intensities[k] = 0;
-    }
-
-    /* 逐个点填入 ranges/intensities */
-    for (int i = 0; i < count; i++) {
-        /* 把"角度"映射为数组下标:
-         * 下标 = 1008 - 角度 * 42 / 15
-         * 这里做了方向反转, 使下标顺序符合 LaserScan 的 -180°~180° 约定 */
-        int point_idx = 1008 - points[i].degree * 42 / 15;
-
-        if(point_idx < 0 || point_idx > 1007)
-        {
-            continue;   // 越界的点丢弃
-        }
-
-      if (points[i].range == 0.0) {
-        /* 距离为 0 视为无效, 用无穷大表示 */
-        msg.ranges[point_idx] = std::numeric_limits<float>::infinity();
-        msg.intensities[point_idx] = 0;
-      }
-      else if(points[i].range<min_distance||points[i].range>max_distance){
-        /* 超出有效距离范围的点也置为无穷远 */
-        msg.ranges[point_idx] = std::numeric_limits<float>::infinity();
-        msg.intensities[point_idx] = 0;
-      }
-      else {
-        /* 有效点: 填入实际距离与强度 */
-        double dist = points[i].range;
-        msg.ranges[point_idx] = (float) dist;
-        msg.intensities[point_idx] = points[i].intensity;
-      }
-
-      /* 若启用截断模式, 把指定角度区间内的点屏蔽掉(置为无穷远) */
-      if(truncated_mode_==1)
-            {
-                for (int j = 0; j < disable_angle_max_range.size(); ++j) {
-          if ((point_idx >= (disable_angle_min_range[j] * count / 360) ) &&
-              (point_idx <= (disable_angle_max_range[j] * count / 360 ))) {
-            msg.ranges[point_idx] = std::numeric_limits<float>::infinity();
-            msg.intensities[point_idx] = 0;
+    msg.angle_min = -M_PI;
+    msg.angle_increment = 2.0 * M_PI / count;
+    msg.angle_max = msg.angle_min + (count - 1) * msg.angle_increment;
+    msg.range_min = std::max(0.02, min_distance);
+    msg.range_max = std::min(50.0, max_distance);
+    msg.scan_time = scan_time;
+    // 输出数组按反向角度排序，不能将其误当作正向依次采样的时间序列。
+    msg.time_increment = 0;
+    msg.ranges.assign(count, std::numeric_limits<float>::infinity());
+    msg.intensities.assign(count, 0.0f);
+    for (int index = 0; index < count; ++index) {
+      const double dist = points[index].range;
+      if (!std::isfinite(dist) || dist < msg.range_min || dist > msg.range_max)
+        continue;
+      bool masked = false;
+      if (truncated_mode_ == 1) {
+        const size_t masks = std::min(disable_angle_min_range.size(), disable_angle_max_range.size());
+        for (size_t j = 0; j < masks; ++j) {
+          if (index >= disable_angle_min_range[j] * count / 360 &&
+              index <= disable_angle_max_range[j] * count / 360) {
+            masked = true;
+            break;
           }
         }
-            }
+      }
+      if (!masked) {
+        msg.ranges[index] = static_cast<float>(dist);
+        msg.intensities[index] = points[index].intensity;
+      }
     }
-    pub_.publish(msg);   // 发布这一圈点云
-    wait_for_wake = true;  // 重新进入等待状态
+    pub_.publish(msg);
   }
-}
-
 }
 
 /*

@@ -10,6 +10,7 @@
 #define LSM10_H
 #include <boost/date_time/posix_time/posix_time.hpp>  // 时间相关(用于计算转速)
 #include <boost/thread.hpp>                            // 线程,互斥锁,条件变量
+#include <atomic>
 #include <string>
 #include <ros/ros.h>
 #include <sensor_msgs/LaserScan.h>                     // 标准激光点云消息
@@ -67,15 +68,14 @@ public:
     LSIOSR * serial_;                 // 串口驱动对象
     boost::thread *recv_thread_;      // 接收线程句柄
     boost::thread *pubscan_thread_;   // 发布线程句柄
-    boost::mutex pubscan_mutex_;      // 发布线程的互斥锁(配合条件变量)
     boost::mutex mutex_;              // 保护 scan_points_ / scan_points_bak_ 的锁
     boost::condition_variable pubscan_cond_;  // 条件变量: 通知发布线程"一圈数据就绪"
 
-    bool is_shutdown_;    // 关闭标志, 置位后各线程退出
-    int data_len_;        // 接收缓冲区大小(字节)
+    std::atomic<bool> is_shutdown_;    // 关闭标志, 置位后各线程退出
+    unsigned long scan_generation_ = 0;
     int points_size_;     // 一圈总点数(1008)
     int rpm_;             // 标称转速(转/分)
-    double real_rpm_;     // 实测转速(转/秒)
+    std::atomic<double> real_rpm_{0.0};     // 实测转速(转/秒)
 
     ros::Time pre_time_;  // 上一圈数据的结束时间
     ros::Time time_;      // 当前圈数据的结束时间

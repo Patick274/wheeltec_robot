@@ -3,7 +3,7 @@
 #局部代价地图参数命名空间
 local_costmap:
   #代价地图的TF参考坐标系
-  global_frame: map #odom_combined #map
+  global_frame: odom_combined
   #机器人的TF坐标名称
   robot_base_frame: base_footprint
   #global_frame和robot_base_frame间的TF坐标停止发布多久后,控制机器人停止,单位:s
@@ -33,6 +33,3 @@ local_costmap:
     - {name: inflation_layer,     type: "costmap_2d::InflationLayer"}
   #各地图层的参数,会以地图层名称作为命名空间
   #各地图层的参数,会在[costmap_common_params.yaml]内进行设置
-  inflation:
-    inflation_radius: 0.1
-    cost_scaling_factor: 30.0

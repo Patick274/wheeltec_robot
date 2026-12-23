@@ -14,7 +14,7 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 
 ## 2. 核对控制链
 
-先在执行机构无法动作的条件下核对话题、断流和仲裁。底盘、升降、遥控、双雷达、规划与仲裁配置要使用同一版。检查自启服务，保留一套底盘和升降实例，手柄有信号时独占本机人工控制，键盘待命。不要叠加会另起底盘的旧 navigation.launch、mapping.launch。
+先在执行机构无法动作的条件下核对话题、断流和仲裁。底盘、升降、遥控、双雷达、规划与仲裁配置要使用同一版。检查自启服务，保留一套底盘和升降实例，手柄有信号时独占本机人工控制，键盘待命。导航入口现已统一为叠加层。建图也使用 outdoor_overlay.launch，旧 mapping.launch 仍包含底盘。
 
 **遥控器与键盘的交接**
 
@@ -35,9 +35,32 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 - 受监督收回须满足 `enabled=false`、`drive_enabled=false`、`busy=false`、`frame_confirmed=true`，无故障且底盘停稳。再次 LB 还要求首次失能成功、操纵件回中、停止补发结束。固定差速，A/B/Y不映射。RB和第二次LB自动执行坐标确认，无须按Y。节点重启后计数异常时，暂停收回并独立核实物理位置。不要用重锚绕过检查。
 - 试验报告中的 `joy_results` 列出手柄事件，`lift_sessions` 记录各会话的起止计数。跨会话差值可能包含真实运动，不能单独证明原点漂移。
 - `/outdoor_guard/state` 启动为 `manual / startup`。导航和 HX 默认均未授权。两项 SetBool 服务为 `/outdoor_guard/arm_navigation` 和 `/outdoor_guard/arm_remote`。任一传 false 都撤销授权。仅在现场允许测试后才可申请对应模式。
-- 申请要求人工通道静默超过 0.5 s、有效融合扫描、无已知未结束目标。导航还需 0.6 s 内的目标状态，并在授权后创建新目标。10 s 内无首条获准命令即失效。导航和 HX 的试验软件上限为 0.15 m/s 和 0.25 rad/s，按比例缩放，未实测停车距离。
-- 手动底盘命令、非零升降方向、扫描无效、扫描或指令间隔超过 0.30 s 等会撤销相应授权并请求零速。导航退出还会请求取消目标，需复查 /move_base/status。信号恢复后不自动续行。人工通道不经过扫描检查。双雷达须各有新帧和有效回波，开阔地单侧全无回波也可能中断融合。
-- 已有一套基础节点后，可用 `outdoor_overlay.launch` 单独叠加双雷达及建图或定位。默认 `mode:=mapping`。切换前先停止旧叠加层。导航要求 `mode:=navigation`、已核验的地图绝对路径 `map_file:=...` 和 `local_planner:=teb` 或 `dwa`。启动叠加层不会自动授予运动权限。
+- 申请要求人工通道静默超过 0.5 s、有效融合扫描、0.5 s 内的底盘里程计与健康升降反馈、无未结束目标。导航还需 0.6 s 内的目标状态，并在授权后创建新目标。服务拒绝时返回实际守卫状态和原因。10 s 内无首条获准命令即失效。导航和 HX 的试验软件上限为 0.15 m/s 和 0.25 rad/s，按比例缩放，未实测停车距离。
+- 手柄推杆、扳机、RB/LB（即使手柄未武装）、手动底盘命令、非零升降方向、重新设定初始位姿、扫描无效、扫描或指令间隔超过 0.30 s、里程计或升降状态断流超过 0.5 s、升降故障及CAN会话变化均会撤销授权并请求零速。导航退出还会请求取消目标，需复查 /move_base/status。信号恢复后不自动续行。人工通道不经过扫描检查。双雷达须各有有效新帧，时间差最多 0.10 s。单侧缺包的整圈不发布，开阔地单侧全无回波也可能中断融合。
+- 已有一套基础节点后，可用 `outdoor_overlay.launch` 单独叠加双雷达及建图或定位。默认 `mode:=mapping`。切换前先停止旧叠加层。导航也可直接用 `all_control_command navigation.launch`，两入口执行同一导航启动文件。地图路径必填，启动叠加层不会自动授予运动权限。
+
+### 导航首轮实机测试
+
+1. 先在 Jetson 隔离构建并复测 CAN 复联。确认升降处于低位且停稳，底盘与硬件急停正常。读取 `/lift/status` 确认 `feedback_valid=true`、`connected=true`、`can_reconnect_pending=false` 和 `stop_latched=false`。软件状态不能证明机械停止。
+2. 如现场没有地图，先启动 `roslaunch all_control_command outdoor_overlay.launch mode:=mapping`，手动低速建图并保存到现场专用目录。结束建图叠加层后再启动定位。先核实双雷达实测安装方向、已知障碍物在 RViz 中的角度与距离，以及车体轮廓 0.74 × 0.58 m 是否涵盖实际突出部件。
+3. 在基础栈已运行且旧建图/导航叠加层已退出时，加载现场地图。
+
+   ```bash
+   roslaunch all_control_command navigation.launch map_file:=/实际路径/field.yaml local_planner:=teb
+   ```
+
+4. 在 RViz 以 `map` 为 Fixed Frame，使用 2D Pose Estimate 拟合当前位置和朝向。检查地图、融合扫描、机器人轮廓与障碍物重合情况。检查 `/scan1`、`/scan2`、`/scan`、`/odom`、`/lift/status` 持续更新，`/cmd_vel` 只有 `twist_mux` 发布。`rosrun tf tf_echo map base_footprint` 与 `rosrun tf tf_echo base_footprint laser` 均应正常。确认站位和地图一致才继续。AMCL 使用差速模型，全局代价地图为 `map`，局部为 `odom_combined`。融合扫描无逐点运动补偿。
+5. 启动现场记录 `python3 src/turn_on_wheeltec_robot/scripts/field_check.py record --seconds 60 --kernel`。人工通道空闲后申请导航授权，观察守卫是否返回成功及当前原因。
+
+   ```bash
+   rosservice call /outdoor_guard/arm_navigation "data: true"
+   rostopic echo /outdoor_guard/state
+   ```
+
+6. 授权后 10 秒内，用 RViz 2D Nav Goal 提交一个附近、已知无遮挡的短距离目标。TEB 与 DWA 的首轮速度上限均为 0.15 m/s、0.25 rad/s。每轮只发一个新目标，完成或取消后再次授权。可用 `rosservice call /outdoor_guard/arm_navigation "data: false"` 撤销授权。原 `send_mark.py` 会重复巡航/重试，首轮入口不自动启动它。
+7. 单点直行、转向、到点停车均通过后，再分开测试障碍绕行、手柄接管、导航取消，以及雷达、里程计和 CAN 异常。通信断流试验须由现场人员在低速和可控条件下开展。恢复数据后应保持 `manual`，旧目标不能自动恢复。对照记录确认零速、取消与真实停车情况。
+
+自带控制台可用 `roslaunch turn_on_wheeltec_robot rviz_nav_console.launch local_planner:=teb`，DWA 时同步改为 `dwa`。它显示路径和记录航点，2D Nav Goal 会发送实际目标，航点 YAML 本身不执行巡航。
 
 ## 3. 分项记录与回看
 

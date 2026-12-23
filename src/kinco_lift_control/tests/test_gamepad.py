@@ -58,7 +58,7 @@ class GamepadTests(unittest.TestCase):
                                            'joy_callbacks.cpp', '-o', exe], cwd=folder,
                                           capture_output=True, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            for case in ('ownership', 'edge', 'short', 'nan', 'late', 'reconnect', 'startup',
+            for case in ('ownership', 'nav_takeover', 'edge', 'short', 'nan', 'late', 'reconnect', 'startup',
                          'disable', 'neutral', 'enable_neutral', 'held_enable', 'release',
                          'conflicting', 'disconnect', 'continuous', 'base_disarmed',
                          'both_triggers', 'unused_buttons', 'fixed_diff',

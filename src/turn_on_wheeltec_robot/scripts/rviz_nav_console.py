@@ -39,6 +39,9 @@ def pose_stamped_to_dict(msg):
 
 
 class RvizNavConsole(QtWidgets.QMainWindow):
+    goal_received = QtCore.Signal(object)
+    initial_pose_received = QtCore.Signal(object)
+
     def __init__(self):
         super(RvizNavConsole, self).__init__()
         self.setWindowTitle('RViz-style Navigation Console')
@@ -49,8 +52,8 @@ class RvizNavConsole(QtWidgets.QMainWindow):
         self.map_topic = rospy.get_param('~map_topic', '/map')
         self.scan_topic = rospy.get_param('~scan_topic', '/scan')
         self.pointcloud_topic = rospy.get_param('~pointcloud_topic', '/camera/depth/color/points')
-        self.global_path_topic = rospy.get_param('~global_path_topic', '/move_base/NavfnROS/plan')
-        self.local_path_topic = rospy.get_param('~local_path_topic', '/move_base/TrajectoryPlannerROS/local_plan')
+        self.global_path_topic = rospy.get_param('~global_path_topic', '/move_base/GlobalPlanner/plan')
+        self.local_path_topic = rospy.get_param('~local_path_topic', '/move_base/TebLocalPlannerROS/local_plan')
         self.amcl_topic = rospy.get_param('~amcl_topic', '/amcl_pose')
         self.fixed_frame = rospy.get_param('~fixed_frame', 'map')
         self.yaml_path = rospy.get_param('~waypoints_yaml', os.path.expanduser('~/waypoints.yaml'))
@@ -149,7 +152,7 @@ class RvizNavConsole(QtWidgets.QMainWindow):
         note = QtWidgets.QLabel(
             'Usage:\n'
             '1) click "2D Pose Estimate" then drag on map to set initial pose\n'
-            '2) click "2D Nav Goal" then drag on map to add patrol goals\n'
+            '2) "2D Nav Goal" publishes a real goal; first check navigation authorization\n'
             '3) clicked goals are captured from /move_base_simple/goal and can be saved to YAML'
         )
         note.setWordWrap(True)
@@ -175,10 +178,12 @@ class RvizNavConsole(QtWidgets.QMainWindow):
         self.btn_publish_initial.clicked.connect(self.republish_initial_pose)
 
     def _setup_ros(self):
-        self.initial_pub = rospy.Publisher(self.initialpose_topic, PoseWithCovarianceStamped, queue_size=1, latch=True)
-        self.goal_sub = rospy.Subscriber(self.goal_topic, PoseStamped, self._on_goal_clicked, queue_size=10)
-        self.initial_sub = rospy.Subscriber(self.initialpose_topic, PoseWithCovarianceStamped, self._on_initial_pose, queue_size=10)
+        self.initial_pub = rospy.Publisher(self.initialpose_topic, PoseWithCovarianceStamped, queue_size=1)
         self.last_clicked_goal = None
+        self.goal_received.connect(self._on_goal_clicked, QtCore.Qt.QueuedConnection)
+        self.initial_pose_received.connect(self._on_initial_pose, QtCore.Qt.QueuedConnection)
+        self.goal_sub = rospy.Subscriber(self.goal_topic, PoseStamped, self.goal_received.emit, queue_size=10)
+        self.initial_sub = rospy.Subscriber(self.initialpose_topic, PoseWithCovarianceStamped, self.initial_pose_received.emit, queue_size=10)
 
     def _setup_rviz(self):
         self.manager = rviz.VisualizationManager(self.render_panel)

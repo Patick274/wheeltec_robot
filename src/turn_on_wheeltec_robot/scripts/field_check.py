@@ -8,10 +8,11 @@ import subprocess
 import time
 from contextlib import contextmanager
 
-TOPICS = ('/joy', '/manual/keyboard_permit', '/manual/joy_result', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
+TOPICS = ('/joy', '/manual/keyboard_permit', '/manual/joy_result', '/manual/joy_intent', '/scan1', '/scan2', '/scan', '/odom', '/cmd_vel_teleop',
           '/cmd_vel_planned', '/cmd_vel_nav', '/cmd_vel_nav_checked', '/cmd_vel',
           '/lift/status', '/lift/manual_state', '/lift/joy_home_lease', '/lift/keyboard_command', '/lift/base_motion_permit',
-          '/outdoor_guard/state', '/move_base/status', '/move_base/cancel',
+          '/outdoor_guard/state', '/move_base/status', '/move_base/cancel', '/move_base/goal', '/move_base/result',
+          '/amcl_pose', '/initialpose', '/move_base_simple/goal', '/lift/base_motion_request',
           '/tf', '/tf_static', '/usb_cam/camera_info')
 
 
@@ -93,7 +94,10 @@ def merge_evidence(report, kernel_file, exit_file=None):
                         else:
                             stamp = float(row['unix_s'])
                             detail = {k: row[k] for k in ('event', 'pid', 'child', 'wstatus', 'signal',
-                                                          'code', 'exception', 'session_id') if k in row}
+                                                          'code', 'exception', 'session_id', 'previous_session_id',
+                                                          'attempt', 'retry_s', 'error', 'recovery_state',
+                                                          'statusword', 'position', 'error_status', 'error_status2')
+                                      if k in row}
                         if start <= stamp <= end:
                             report['timeline'].append((stamp-start, source, detail))
                             matched += 1
@@ -168,7 +172,8 @@ def summarize(records, event_offset):
                 continue
             state = {k: status.get(k) for k in ('session_id', 'connected', 'drive_enabled',
                      'frame_confirmed', 'reference_counts', 'lower_limit', 'upper_limit',
-                     'stop_latched', 'recovering', 'error_status', 'error_status2')}
+                     'stop_latched', 'recovering', 'error_status', 'error_status2',
+                     'feedback_valid', 'can_poisoned', 'can_recovery_state', 'can_reconnect_pending')}
             if state != previous_state:
                 timeline.append((t-start, 'lift', dict(state, counts=status.get('position_counts'),
                                                        rpm=status.get('velocity_rpm'), message=status.get('message'))))

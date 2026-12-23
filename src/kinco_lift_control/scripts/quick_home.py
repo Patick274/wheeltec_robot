@@ -37,6 +37,7 @@ class HomeClient:
             self.disable = rospy.ServiceProxy(self.ns + '/enable', SetBool)
             self.reference = rospy.ServiceProxy(self.ns + '/reference_here', Trigger)
             self.acknowledge = rospy.ServiceProxy(self.ns + '/acknowledge_home_stop', Trigger)
+            self.acknowledge_can = rospy.ServiceProxy(self.ns + '/acknowledge_can_reconnect', Trigger)
             self.base_stop = rospy.Publisher('/cmd_vel_teleop', Twist, queue_size=1)
 
     def status_cb(self, msg):
@@ -63,6 +64,8 @@ class HomeClient:
             if self.status_time is None or time.monotonic() - self.status_time > 0.75:
                 raise RuntimeError('No fresh /lift/status; inspect the running lift node.')
             state, stamp = dict(self.status), self.status_time
+        if state.get('connected') is False:
+            raise RuntimeError('驱动通信中断或 CAN 会话失效：' + str(state.get('last_can_error') or state.get('message', '')))
         flags = ('connected', 'stop_latched', 'upper_limit', 'lower_limit', 'enabled', 'busy',
                  'drive_enabled', 'recovering', 'stopping', 'frame_confirmed', 'motion_allowed')
         missing = [k for k in flags if type(state.get(k)) is not bool]
@@ -79,7 +82,9 @@ class HomeClient:
         if state['error_status'] or state['error_status2'] or state.get('emcy'):
             raise RuntimeError('驱动故障 0x{:04X}/0x{:04X} EMCY={}'.format(
                 state['error_status'], state['error_status2'], state.get('emcy')))
-        if ((state['stop_latched'] and not (allow_retry and state.get('home_retryable') is True))
+        retryable = (state.get('home_retryable') is True or
+                     (state.get('can_reconnect_pending') is True and state['lower_limit']))
+        if ((state['stop_latched'] and not (allow_retry and retryable))
                 or state['upper_limit'] or state.get('upper_escape_phase')):
             raise RuntimeError('停止锁存' if state['stop_latched'] else '上限位有效或正在脱离上限位')
         if not state['motion_allowed']:
@@ -128,14 +133,15 @@ class HomeClient:
             if not state['frame_confirmed'] and not state['lower_limit']:
                 raise RuntimeError('下限位未触发且本会话无可信参考，无法验证悬空计数。')
             if state['stop_latched']:
-                self.stage = '核验上次回位监督停止'
+                can_recovered = state.get('can_reconnect_pending') is True
+                self.stage = '核验CAN复联与下限位' if can_recovered else '核验上次回位监督停止'
                 if (state['busy'] or state['stopping'] or state['enabled'] or state['drive_enabled']
                         or abs(state['velocity_rpm']) > 1 or state['home_interlock']
                         or state.get('manual_input_recent')):
                     time.sleep(.05)
                     continue
                 if not acknowledged:
-                    result = self.acknowledge()
+                    result = self.acknowledge_can() if can_recovered else self.acknowledge()
                     if not result.success:
                         raise RuntimeError('回位监督停止核验失败：' + result.message)
                     acknowledged = True

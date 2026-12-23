@@ -1,4 +1,5 @@
 """Offline admission tests. No ROS master, drivers or timers."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -14,12 +15,31 @@ def scan(stamp, ranges=(1.0, 2., 3.)):
               range_min=0.1, range_max=15., ranges=ranges, angle_increment=0.01)
 
 
+def lift_status(**changes):
+    status = dict(session_id='session1', connected=True, feedback_valid=True,
+                  error_status=0, error_status2=0, stop_latched=False,
+                  can_reconnect_pending=False, home_active=False, recovering=False,
+                  upper_escape_phase=None, stopping=False, drive_enabled=False, enabled=False)
+    status.update(changes)
+    return json.dumps(status)
+
+
+def odometry(stamp):
+    vec = NS(x=0., y=0., z=0.)
+    return NS(header=NS(stamp=NS(to_sec=lambda: stamp), frame_id='odom_combined'),
+              child_frame_id='base_footprint',
+              pose=NS(pose=NS(position=vec, orientation=NS(x=0., y=0., z=0., w=1.))),
+              twist=NS(twist=NS(linear=vec, angular=vec)))
+
+
 class GuardTests(unittest.TestCase):
     def setUp(self):
         from outdoor_guard import Admission
         self.g = Admission()
         self.g.scan(scan(10), 10, 1)
         self.g.status([], 10, 10, 1)
+        self.g.odometry(odometry(10), 10, 1)
+        self.g.lift(lift_status(), 10, 1)
 
     def active(self):
         self.assertTrue(self.g.arm(10.01, 1.01))
@@ -39,6 +59,8 @@ class GuardTests(unittest.TestCase):
         self.assertFalse(self.g.allow(10.09, 1.09))
         self.assertFalse(self.g.arm(10.09, 1.09))
         self.g.scan(scan(11), 11, 2)
+        self.g.odometry(odometry(11), 11, 2)
+        self.g.lift(lift_status(), 11, 2)
         self.g.status([('new', 10.02)], 11, 11, 2)
         self.assertFalse(self.g.allow(11, 2))
         self.assertFalse(self.g.arm(11, 2))
@@ -91,6 +113,34 @@ class GuardTests(unittest.TestCase):
         self.g.scan(scan(10.34), 10.34, 1.34)
         self.assertFalse(self.g.allow(10.34, 1.34))
 
+    def test_missing_lift_or_odom_denies_arm(self):
+        for attr in ('lift_at', 'odom_at'):
+            self.setUp()
+            setattr(self.g, attr, float('-inf'))
+            self.assertFalse(self.g.arm(10.01, 1.01))
+
+    def test_lift_fault_and_new_session_require_new_goal(self):
+        for update in (dict(connected=False, feedback_valid=False),
+                       dict(can_reconnect_pending=True), dict(session_id='new_session'),
+                       dict(home_active=True), dict(drive_enabled=True)):
+            with self.subTest(update=update):
+                self.setUp()
+                self.active()
+                self.g.lift(lift_status(**update), 10.1, 1.1)
+                self.assertEqual(self.g.mode, 'manual')
+                self.g.lift(lift_status(), 10.2, 1.2)
+                self.assertFalse(self.g.allow(10.2, 1.2))
+
+    def test_odom_loss_invalidates_navigation_even_with_other_heartbeats(self):
+        self.active()
+        for t in (0.2, 0.4, 0.51):
+            self.g.scan(scan(10+t), 10+t, 1+t)
+            self.g.lift(lift_status(), 10+t, 1+t)
+            self.g.status([('new', 10.02)], 10+t, 10+t, 1+t)
+            allowed = self.g.allow(10+t, 1+t)
+        self.assertFalse(allowed)
+        self.assertEqual(self.g.reason, 'odometry missing/stale')
+
 
 class Wiring(unittest.TestCase):
     def test_mux_only_accepts_guarded_nav(self):
@@ -111,3 +161,9 @@ class Wiring(unittest.TestCase):
             self.assertFalse(node.get('file').endswith(('turn_on_wheeltec_robot.launch',
                                                        'base_serial.launch', 'lift.launch')))
         self.assertIsNone(tree.find("arg[@name='map_file']").get('default'))
+        for package in ('all_control_command', 'turn_on_wheeltec_robot'):
+            tree = ET.parse(ROOT.parent/package/'launch/navigation.launch')
+            self.assertIsNone(tree.find("arg[@name='map_file']").get('default'))
+            for node in tree.iter('include'):
+                self.assertFalse(node.get('file').endswith(('turn_on_wheeltec_robot.launch', 'base_serial.launch', 'lift.launch')))
+            self.assertIsNone(tree.find('.//node[@type="send_mark.py"]'))

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """ROS1 navigation / remote admission. Only forwards new commands, never replays."""
+import json
 import math
 import threading
 import time
@@ -9,6 +10,10 @@ class Admission:
     def __init__(self):
         self.scan_at = self.status_at = self.manual_at = self.cmd_at = -math.inf
         self.scan_stamp = self.status_stamp = 0
+        self.odom_at = self.lift_at = -math.inf
+        self.odom_stamp = 0
+        self.lift_session = None
+        self.lift_reason = 'no lift feedback'
         self.running = []
         self.mode = 'manual'
         self.reason = 'startup'
@@ -23,7 +28,8 @@ class Admission:
         stamp = msg.header.stamp.to_sec()
         if (not msg.header.frame_id or not 0 < stamp <= ros or stamp <= self.scan_stamp
                 or ros - stamp > 0.30 or not math.isfinite(msg.angle_increment)
-                or msg.angle_increment == 0 or not 0 <= msg.range_min < msg.range_max
+                or msg.angle_increment == 0 or not math.isfinite(msg.range_max)
+                or not 0 <= msg.range_min < msg.range_max
                 or not any(math.isfinite(x) and msg.range_min <= x <= msg.range_max
                            for x in msg.ranges)):
             self.scan_at = -math.inf
@@ -52,9 +58,52 @@ class Admission:
             return
         self.goal = key
 
-    def manual(self, now):
+    def manual(self, now, reason='manual takeover'):
         self.manual_at = now
-        self.stop('manual takeover')
+        self.stop(reason)
+
+    def odometry(self, msg, ros, now):
+        self.check(ros, now)
+        stamp = msg.header.stamp.to_sec()
+        pose, vel = msg.pose.pose, msg.twist.twist
+        values = (pose.position.x, pose.position.y, pose.position.z,
+                  pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w,
+                  vel.linear.x, vel.linear.y, vel.angular.z)
+        if (not msg.header.frame_id or not msg.child_frame_id
+                or not self.odom_stamp < stamp <= ros or ros-stamp > 0.5
+                or not all(math.isfinite(v) for v in values)):
+            self.odom_at = -math.inf
+            if self.mode != 'manual':
+                self.stop('invalid odometry')
+            return
+        self.odom_at, self.odom_stamp = now, stamp
+
+    def lift(self, raw, ros, now):
+        self.check(ros, now)
+        try:
+            status = json.loads(raw)
+            session = status['session_id']
+            if not isinstance(session, str) or not session:
+                raise ValueError('missing session')
+            healthy = (status['connected'] is True and status['feedback_valid'] is True
+                       and status['error_status'] == status['error_status2'] == 0
+                       and status['stop_latched'] is False and not status['can_reconnect_pending']
+                       and not status['home_active'] and not status['recovering']
+                       and not status['upper_escape_phase'] and not status['stopping']
+                       and (status['drive_enabled'] is False or
+                            (status['drive_enabled'] is True and status['enabled'] is True)))
+        except (ValueError, KeyError, TypeError):
+            self.lift_at = -math.inf
+            self.lift_reason = 'invalid lift feedback'
+            if self.mode != 'manual':
+                self.stop(self.lift_reason)
+            return
+        changed = self.lift_session is not None and session != self.lift_session
+        self.lift_session = session
+        self.lift_at = now if healthy else -math.inf
+        self.lift_reason = '' if healthy else 'lift unavailable: ' + str(status.get('message') or 'fault, recovery or home in progress')
+        if self.mode != 'manual' and (changed or not healthy):
+            self.stop('lift session changed' if changed else self.lift_reason)
 
     def scan_ok(self, ros, now):
         return 0 <= now-self.scan_at <= 0.30 and 0 <= ros-self.scan_stamp <= 0.30
@@ -62,10 +111,26 @@ class Admission:
     def status_ok(self, ros, now):
         return 0 <= now-self.status_at <= 0.6 and 0 <= ros-self.status_stamp <= 0.6
 
+    def health_reason(self, ros, now):
+        if not self.scan_ok(ros, now):
+            return 'scan timeout'
+        if not (0 <= now-self.odom_at <= 0.5 and 0 <= ros-self.odom_stamp <= 0.5):
+            return 'odometry missing/stale'
+        if not 0 <= now-self.lift_at <= 0.5:
+            return self.lift_reason or 'lift feedback timeout'
+        return ''
+
     def arm(self, ros, now, mode='navigation'):
-        if (mode not in ('navigation', 'remote') or self.mode != 'manual'
-                or now-self.manual_at <= 0.5 or not self.scan_ok(ros, now)
-                or self.running or (mode == 'navigation' and not self.status_ok(ros, now))):
+        if mode not in ('navigation', 'remote') or self.mode != 'manual':
+            return False
+        self.reason = self.health_reason(ros, now)
+        if now-self.manual_at <= 0.5:
+            self.reason = 'manual input recently active'
+        elif self.running:
+            self.reason = 'previous goal still active'
+        elif mode == 'navigation' and not self.status_ok(ros, now):
+            self.reason = 'goal status missing/stale'
+        if self.reason:
             return False
         self.mode, self.armed_stamp, self.armed_at = mode, ros, now
         self.reason = 'waiting for new goal' if mode == 'navigation' else 'waiting for remote command'
@@ -74,8 +139,9 @@ class Admission:
     def check(self, ros, now):
         if self.mode == 'manual':
             return
-        if not self.scan_ok(ros, now):
-            self.stop('scan timeout')
+        reason = self.health_reason(ros, now)
+        if reason:
+            self.stop(reason)
         elif self.mode == 'navigation' and not self.status_ok(ros, now):
             self.stop('status timeout')
         elif self.cmd_at != -math.inf and now-self.cmd_at > 0.3:
@@ -96,9 +162,10 @@ class Admission:
 def run():
     import rospy
     from actionlib_msgs.msg import GoalID, GoalStatus, GoalStatusArray
-    from geometry_msgs.msg import Twist
+    from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+    from nav_msgs.msg import Odometry
     from sensor_msgs.msg import LaserScan
-    from std_msgs.msg import Int8, String
+    from std_msgs.msg import Int8, String, Time
     from std_srvs.srv import SetBool, SetBoolResponse
 
     rospy.init_node('outdoor_guard')
@@ -131,9 +198,9 @@ def run():
         if not req.data:
             takeover()
             return SetBoolResponse(True, 'disarmed')
-        ok = update(lambda ros, now: state.arm(ros, now, mode))
-        return SetBoolResponse(ok, 'armed: '+mode if ok else
-                               'Need manual mode, fresh scan, idle controls and no old goal. Navigation also needs fresh status.')
+        with lock:
+            ok = update(lambda ros, now: state.arm(ros, now, mode))
+            return SetBoolResponse(ok, 'armed: '+mode if ok else state.mode+' / '+state.reason)
 
     def status(msg):
         active = [(s.goal_id.id, s.goal_id.stamp.to_sec()) for s in msg.status_list
@@ -151,7 +218,7 @@ def run():
             if source != state.mode:
                 return
             x, y, w = msg.linear.x, msg.linear.y, msg.angular.z
-            if (not all(math.isfinite(v) for v in (x,y,w)) or msg.linear.z
+            if (not all(math.isfinite(v) for v in (x,y,w)) or y != 0 or msg.linear.z
                     or msg.angular.x or msg.angular.y):
                 update(lambda ros, now: state.stop('invalid command'))
                 return
@@ -164,8 +231,13 @@ def run():
             out.publish(cmd)
 
     rospy.Subscriber('/scan', LaserScan, lambda m: update(state.scan, m), queue_size=1)
+    rospy.Subscriber('/odom', Odometry, lambda m: update(state.odometry, m), queue_size=1)
+    rospy.Subscriber('/lift/status', String, lambda m: update(state.lift, m.data), queue_size=1)
     rospy.Subscriber('/move_base/status', GoalStatusArray, status, queue_size=1)
     rospy.Subscriber('/cmd_vel_teleop', Twist, takeover, queue_size=1)
+    rospy.Subscriber('/manual/joy_intent', Time, takeover, queue_size=1)
+    rospy.Subscriber('/initialpose', PoseWithCovarianceStamped,
+                     lambda _: update(lambda ros, now: state.manual(now, 'initial pose changed')), queue_size=1)
     rospy.Subscriber('/lift/keyboard_command', Int8, lambda m: takeover() if m.data else None, queue_size=1)
     rospy.Subscriber('/cmd_vel_planned', Twist, command, callback_args='navigation', queue_size=1)
     rospy.Subscriber('/cmd_vel_nav', Twist, command, callback_args='remote', queue_size=1)

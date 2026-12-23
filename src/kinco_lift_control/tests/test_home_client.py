@@ -223,6 +223,17 @@ class HomeClientTests(unittest.TestCase):
         self.proxies['/lift/home_to_lower_limit'].assert_called_once()
         self.proxies['/lift/stop'].assert_not_called()
 
+    def test_new_launch_acknowledges_reconnected_can_only_at_lower(self):
+        client = self.client()
+        self.state(client, stop_latched=True, can_reconnect_pending=True,
+                   lower_limit=True, frame_confirmed=False)
+        with patch.object(self.module.time, 'sleep',
+                          side_effect=lambda _: self.state(client, lower_limit=True)):
+            self.assertEqual(client.run(), 0)
+        self.proxies['/lift/acknowledge_can_reconnect'].assert_called_once()
+        self.proxies['/lift/home_to_lower_limit'].assert_called_once()
+        self.proxies['/lift/stop'].assert_not_called()
+
     def test_failed_home_client_preserves_backend_supervision_stop(self):
         client = self.client()
         self.state(client)

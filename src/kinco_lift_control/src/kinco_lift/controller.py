@@ -1,13 +1,13 @@
 """单轴升降控制层:单位换算,使能状态机,位置指令,限位及停止锁存.
 
 本层不依赖ROS,既供真实节点调用,也供离线测试调用.
-FD125实际位置读6063:00;不自动使能,寻零,清故障,重连或保存EEPROM.
+FD125实际位置读6063:00;CAN异常复联后保持锁存，需明确新操作并核验参考与反馈。
 """
 import math
 import threading
 import time
 
-from .canopen import CanError
+from .canopen import CanError, CanTransportError
 from .teleop import MotionBudget, SpeedZones
 
 
@@ -171,6 +171,9 @@ class LiftController:
         self.home_stable_last = None
         self.home_stable_samples = 0
         self.home_retryable = False
+        self.can_loss_latched = False
+        self.can_reconnect_pending = False
+        self.last_can_error = ''
         # 只记录close路径的停机回执,不代表电机已停稳;停稳只能由反馈确认.
         self.stop_confirmed = False
         self.guard_thread = threading.Thread(target=self._guard_loop, daemon=True)
@@ -179,12 +182,13 @@ class LiftController:
     def _guard_loop(self):
         """每100ms询问节点保护;主控制事务卡住时不继续伪装为正常主站."""
         while not self.stop_event.wait(0.1):
-            if self.guard_active and time.monotonic() - self.sdo.last_io < 0.4:
+            sdo = self.sdo
+            if self.guard_active and not sdo.poisoned and time.monotonic() - sdo.last_io < 0.4:
                 try:
-                    self.sdo.guard()
-                except (CanError, OSError):
+                    sdo.guard()
+                except (CanError, OSError) as exc:
                     self.guard_active = False
-                    self.sdo.poisoned = True
+                    sdo.invalidate(exc)
 
     def _write(self, index, value, size=2, sub=0, signed=False):
         self.sdo.write(index, value, size=size, sub=sub, signed=signed)
@@ -1272,7 +1276,12 @@ class LiftController:
             self.cfg.validate_motion(require_travel=False)
             self._check_interlock()
             if self.sdo.poisoned:
-                raise LiftError('Invalid CAN session. Inspect connection and restart node.')
+                raise LiftReject('Invalid CAN session. Wait for communication recovery: ' + self.last_can_error)
+            # 即使故障字非零也可直接读状态/速度，必须确认轴未使能且停稳才允许人工复位。
+            self.word = self.sdo.read(0x6041, size=2)
+            self.velocity = self.sdo.read(0x606C, signed=True)
+            if self.word & 4 or abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftReject('Drive must report disabled standstill before reset.')
             if self.stopping:
                 self.word = self.sdo.read(0x6041, size=2)
                 self.velocity = self.sdo.read(0x606C, signed=True)
@@ -1285,6 +1294,7 @@ class LiftController:
             self.sdo.emcy = 0
             self.latched = False
             self.home_retryable = False
+            self.can_reconnect_pending = False
             self.reference = None
             self.keyboard_confirmed = False
             self.frame_confirmed = False
@@ -1296,9 +1306,15 @@ class LiftController:
         lower, upper = self._limits()
         height_mm = self._height(self.position)
         initial = self.cfg.initial_top_height
-        return dict(connected=self.connected and not self.sdo.poisoned,
-                    startup_counts=self.startup_counts, drive_enabled=bool(self.word & 4),
-                    velocity_rpm=(self.velocity * 1875 / (512 * self.cfg.counts) if self.cfg.counts else None),
+        valid = self.connected and not self.sdo.poisoned
+        return dict(connected=valid, feedback_valid=valid,
+                    can_poisoned=self.sdo.poisoned, can_reconnect_pending=self.can_reconnect_pending,
+                    last_can_error=self.last_can_error or self.sdo.poison_reason,
+                    startup_counts=self.startup_counts,
+                    drive_enabled=(bool(self.word & 4) if not self.sdo.poisoned else None),
+                    last_drive_enabled=bool(self.word & 4),
+                    velocity_rpm=(self.velocity * 1875 / (512 * self.cfg.counts)
+                                  if self.cfg.counts and not self.sdo.poisoned else None),
                     enabled=self.armed, busy=self.busy or self.stopping or bool(
                         not self.armed and self.cfg.counts and abs(self.velocity) > self.cfg.velocity_raw(1)),
                     stopping=self.stopping,
@@ -1333,15 +1349,100 @@ class LiftController:
 
     def fail(self, reason):
         """异常统一入口:撤销零点,记录原因,并尽力请求停机."""
+        if self.sdo.poisoned:
+            if self.can_loss_latched:
+                return False
+            self.can_loss_latched = True
+            self.can_reconnect_pending = False
+            self.last_can_error = self.sdo.poison_reason or str(reason)
+            self.connected = False
+            self.reference = None
+            self.keyboard_confirmed = self.frame_confirmed = False
+            self.manual_generation += 1
+            was_writing = self.armed or self.guard_active or self.busy
+            result = self.stop('CAN disconnected: ' + self.last_can_error)
+            if self.took_control and not was_writing:
+                self.sdo.emergency_stop_unconfirmed()
+                self.stopping = True
+            self.guard_active = False
+            return result
         if isinstance(reason, HomeSupervisionStop) and self.frame_confirmed and self.reference is not None:
             if self.stop(str(reason)):
                 self.home_retryable = True
                 return True
-        self.connected = False
+        # 升降故障与CAN链路是不同状态，完整SDO反馈仍可用于报告驱动故障。
+        if not isinstance(reason, LiftError):
+            self.connected = False
         self.reference = None
         self.keyboard_confirmed = False
         self.frame_confirmed = False
         return self.stop(str(reason))
+
+    @staticmethod
+    def _reconnect_feedback(candidate):
+        """只读已知对象，不清错误、不发NMT、不设置模式或目标。"""
+        return (candidate.read(0x6041, size=2), candidate.read(0x6063, signed=True),
+                candidate.read(0x60FD), candidate.read(0x606C, signed=True),
+                candidate.read(0x2601, size=2), candidate.read(0x2602, size=2))
+
+    def reconnect_can(self):
+        """在独占锁和旧会话失效条件下重建通信；永远不重新执行旧目标。"""
+        with self.lock:
+            if not self.can_loss_latched or not self.sdo.poisoned:
+                raise LiftReject('No invalid transport session to recover.')
+            self.guard_active = False
+            candidate = self.sdo.fresh_candidate()
+            first = self._reconnect_feedback(candidate)
+            if self.took_control and (first[0] & 4 or abs(first[3]) > self.cfg.velocity_raw(1)):
+                # 只有本进程曾实际接管的轴，才允许在复联后补发原有停止策略。
+                candidate.write(0x6040, 0x000B, size=2)
+            time.sleep(.1)
+            second = self._reconnect_feedback(candidate)
+            if self.took_control and (second[0] & 4 or abs(second[3]) > self.cfg.velocity_raw(1)):
+                raise CanTransportError('Communication returned but disabled standstill is not confirmed; retrying.')
+            if self.took_control:
+                time.sleep(.1)
+                second = self._reconnect_feedback(candidate)
+                if second[0] & 4 or abs(second[3]) > self.cfg.velocity_raw(1):
+                    raise CanTransportError('Communication returned but disabled standstill is not stable; retrying.')
+            precision = candidate.read(0x6410, sub=3)
+            self.sdo = candidate
+            self.session_boot = candidate.boot_count
+            self.word, self.position, self.inputs, self.velocity, self.error_status, self.error_status2 = second
+            self.feedback_position, self.feedback_time = self.position, time.monotonic()
+            self.startup_counts = self.position
+            self.connected = True
+            self.armed = self.busy = False
+            self.stopping = bool(self.word & 4 or abs(self.velocity) > self.cfg.velocity_raw(1))
+            self.latched = True
+            self.can_loss_latched = False
+            self.can_reconnect_pending = True
+            self.reference = None
+            self.frame_confirmed = self.keyboard_confirmed = False
+            self.manual_generation += 1
+            self.last_error = ('CAN communication recovered; new session requires disabled standstill, '
+                               'healthy drive and verified reference. SW=0x{:04X} errors=0x{:04X}/0x{:04X} '
+                               'precision={}/{}.'.format(self.word, self.error_status, self.error_status2,
+                                                         precision, self.cfg.counts))
+
+    def acknowledge_can_reconnect(self):
+        """明确新操作仅解除本地CAN恢复锁；不执行驱动故障复位或旧目标。"""
+        with self.lock:
+            if not self.can_reconnect_pending or self.sdo.poisoned:
+                raise LiftReject('No recovered CAN session awaiting verification.')
+            self.cfg.validate_motion(require_travel=False)
+            self.poll()
+            if self.armed or self.stopping or self.word & 4 or abs(self.velocity) > self.cfg.velocity_raw(1):
+                raise LiftReject('CAN recovered: drive must be disabled and stationary.')
+            reason = self.recovery_interlock()
+            if reason:
+                raise LiftReject(reason)
+            if self._limits() != (True, False):
+                raise LiftReject('CAN recovered: lower switch inactive or ambiguous; establish physical reference first.')
+            self._record_checked_reference()
+            self.latched = self.can_reconnect_pending = False
+            self.keyboard_confirmed = True
+            self.last_error = 'CAN recovered; lower physical reference verified by new operator request.'
 
     def failsafe_halt(self):
         """进程崩溃退出的兜底:本会话接管过驱动器才尽力清零速度指令并关断.

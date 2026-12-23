@@ -5,16 +5,14 @@
     <!-- 不可以使用PointCloud,只能使用LaserScan -->
     <arg name="scan_topic" default="scan"/>
     <arg name="map_topic"  default="/map"/>
+    <arg name="odom_model_type" default="diff-corrected"/>
 
     <node pkg="amcl" type="amcl" name="amcl" clear_params="true">
       <param name="use_map_topic" value="$(arg use_map_topic)"/>
       <!-- 使用rtabmap分布的Map,连接TF树 -->
-      <remap from="/map" to="/$(arg map_topic)"/>
+      <remap from="/map" to="$(arg map_topic)"/>
       <!-- Publish scans from best pose at a max of 10 Hz -->
-      <param name="odom_model_type" value="omni-corrected"/>
-      <!-- <param name="odom_model_type" value="omnid"/> -->
-      <!-- <param name="odom_model_type" value="diff"/> -->
-      <!-- <param name="odom_model_type" value="diff-corrected"/> -->
+      <param name="odom_model_type" value="$(arg odom_model_type)"/>
       <param name="odom_alpha5" value="0.1"/>
       <param name="gui_publish_rate" value="10.0"/>
       <param name="laser_max_beams" value="100"/>
@@ -40,6 +38,8 @@
       <param name="update_min_d" value="0.25"/>
       <param name="update_min_a" value="0.2"/>
       <param name="odom_frame_id" value="odom_combined"/>
+      <param name="base_frame_id" value="base_footprint"/>
+      <param name="global_frame_id" value="map"/>
       <param name="resample_interval" value="1"/>
       <!-- Increase tolerance because the computer can get quite busy -->
       <param name="transform_tolerance" value="1.0"/>

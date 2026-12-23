@@ -53,8 +53,8 @@ obstacle_layer:
     data_type: LaserScan
     #保留多久时间内的全部话题数据作为障碍层输入,设置为0代表只保留最近的一帧数据,单位:s
     observation_persistence: 0.0
-    #读取观测源话题的频率,如果进行设置,频率应该设置的比传感器频率低一些.默认0,代表允许观测源一直不发布话题.单位:Hz
-    expected_update_rate: 0.0
+    #期望的最大消息间隔(秒)，与导航守卫一致。0表示禁用超时检查。
+    expected_update_rate: 0.30
     #是否使用该观测源清除自由空间
     clearing: true
     #是否使用该观测源添加障碍物

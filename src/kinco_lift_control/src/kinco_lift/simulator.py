@@ -186,3 +186,9 @@ class SimulatedCan:
     def close(self):
         with self.lock:
             self.closed = True
+
+    def reopen(self):
+        """模拟新主站接收队列，驱动器的实际状态与故障保持原样。"""
+        with self.lock:
+            self.closed = False
+            self.queue.clear()

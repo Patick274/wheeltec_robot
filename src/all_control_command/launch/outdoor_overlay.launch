@@ -1,21 +1,16 @@
 <launch>
-  <!-- 已有一套底盘、lift 和遥控器时使用。这里只加雷达和定位/建图，不启动第二套底盘。 -->
+  <!-- 已有一套底盘、lift 和遥控器时使用。这里只加雷达和定位/建图。 -->
   <arg name="mode" default="mapping"/>
   <arg name="map_file" if="$(eval mode == 'navigation')"/>
   <arg name="car_mode" default="senior_wheeltec"/>
   <arg name="local_planner" default="teb"/>
-  <include file="$(find turn_on_wheeltec_robot)/launch/wheeltec_lidar.launch"/>
-  <include if="$(eval mode == 'mapping')" file="$(find turn_on_wheeltec_robot)/launch/include/algorithm_gmapping.launch"/>
-  <group if="$(eval mode == 'navigation')">
-    <node pkg="map_server" type="map_server" name="outdoor_map" args="$(arg map_file)" required="true"/>
-    <include file="$(find turn_on_wheeltec_robot)/launch/include/amcl.launch">
-      <arg name="map_topic" value="map"/>
-    </include>
-    <include if="$(eval local_planner == 'teb')" file="$(find turn_on_wheeltec_robot)/launch/include/teb_local_planner.launch">
-      <arg name="car_mode" value="$(arg car_mode)"/>
-    </include>
-    <include if="$(eval local_planner == 'dwa')" file="$(find turn_on_wheeltec_robot)/launch/include/dwa_local_planner.launch">
-      <arg name="car_mode" value="$(arg car_mode)"/>
-    </include>
+  <group if="$(eval mode == 'mapping')">
+    <include file="$(find turn_on_wheeltec_robot)/launch/wheeltec_lidar.launch"/>
+    <include file="$(find turn_on_wheeltec_robot)/launch/include/algorithm_gmapping.launch"/>
   </group>
+  <include if="$(eval mode == 'navigation')" file="$(find all_control_command)/launch/navigation.launch">
+    <arg name="map_file" value="$(arg map_file)"/>
+    <arg name="car_mode" value="$(arg car_mode)"/>
+    <arg name="local_planner" value="$(arg local_planner)"/>
+  </include>
 </launch>

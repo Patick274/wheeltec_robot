@@ -35,6 +35,3 @@ global_costmap:
     - {name: inflation_layer,   type: "costmap_2d::InflationLayer"}
   #各地图层的参数,会以地图层名称作为命名空间
   #各地图层的参数,会在[costmap_common_params.yaml]内进行设置
-  inflation:
-    inflation_radius: 0.5
-    cost_scaling_factor: 8

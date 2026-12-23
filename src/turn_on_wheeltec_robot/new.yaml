@@ -113,8 +113,8 @@ launch:
     作用: 建图总入口(开雷达 + 建图算法 + 底层节点)
     参数: mapping_mode 默认 gmapping,可选 hector/karto/cartographer
   navigation.launch:
-    作用: 导航总入口(底层 navigation:=true + 雷达 + map_server + amcl + send_mark)
-    参数: map_file 默认 map/third.yaml;local_planner 透传
+    作用: 导航叠加入口(雷达 + map_server + amcl + move_base，复用已启动的基础栈)
+    参数: map_file 必填，local_planner 默认为 teb
   rrt_slam.launch:
     作用: rrt 自主探索建图(include simple.launch + mapping.launch navigation:=true)
   simple.launch:
@@ -165,11 +165,11 @@ launch_include:
 # ============================================================
 map:
   third.yaml + third.pgm:
-    作用: ★ 当前默认导航地图(navigation.launch 的 map_file 默认值)
+    作用: 历史地图示例，需显式指定地图并核验适用场地
   map_saver.launch:
     作用: 保存地图(map_saver 节点,输出到 map/WHEELTEC.pgm/yaml)
   历史地图(11 / 20220427 / 20220527 / 2107 / first / second 的 .pgm+.yaml):
-    作用: 历年建图产物,当前无 launch 引用(仅 third 被使用),可归档删除
+    作用: 历年建图产物,需按现场地图选择
 
 # ============================================================
 # param_common/   (所有车型共用参数)
@@ -189,7 +189,7 @@ param_common:
     作用: yocs_velocity_smoother 速度平滑参数(默认不用)
   rviz_nav_points_example.yaml:
     作用: 多点导航航点示例(供 rviz_nav_console.py 参考)
-    备注: rviz_nav_console.launch 实际引用的是 discrete_nav_points.yaml(不存在),属遗留笔误
+    备注: 默认保存和加载用户目录下的waypoints.yaml，可通过waypoints_yaml指定路径
 
 # ============================================================
 # scripts/   (脚本)
@@ -236,6 +236,6 @@ urdf:
 常用命令:
   只开底盘: roslaunch turn_on_wheeltec_robot turn_on_wheeltec_robot.launch
   建图:     roslaunch turn_on_wheeltec_robot mapping.launch
-  导航:     roslaunch turn_on_wheeltec_robot navigation.launch
+  导航:     roslaunch turn_on_wheeltec_robot navigation.launch map_file:=现场地图yaml绝对路径
   自主探索: roslaunch turn_on_wheeltec_robot rrt_slam.launch
   绑定串口: sudo bash scripts/wheeltec_udev.sh(新电脑只需一次)

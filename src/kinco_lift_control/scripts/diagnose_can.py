@@ -23,8 +23,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--interface', default='can0')
     parser.add_argument('--json', action='store_true', help='输出便于复制的JSON诊断报告')
+    parser.add_argument('--recent-events', action='store_true', help='读取近期相关USB/CAN内核错误')
     args = parser.parse_args()
-    report = collect_report(args.interface)
+    report = collect_report(args.interface, recent_events=args.recent_events)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

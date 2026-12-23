@@ -52,8 +52,8 @@
 #     mapping_mode:=gmapping(默认) / karto(轻量备选) / cartographer(首选,
 #     需 ~/cartographer_ws 编译完成) / hector
 # outdoor_overlay.launch         已有一个底盘和 lift 时，叠加建图或导航，见 OUTDOOR.md。
-# navigation.launch              旧独立入口，包含底盘，禁止与自启服务叠加。
-#     map_file:=地图yaml路径(默认 turn_on_wheeltec_robot/map/third.yaml)
+# navigation.launch              导航叠加入口，复用已运行的底盘与升降，必须传入地图。
+#     map_file:=现场地图yaml绝对路径(导航必填)
 #     local_planner:=teb(默认) / dwa(Jetson 负载高时切换)
 # rrt_slam.launch                rrt 自主探索建图(建图+导航同时开)
 # keyboard_teleop.launch         键盘控制(指令走 twist_mux 高优先级端)
@@ -66,6 +66,7 @@
 #   自检(scripts/robot_preflight.sh, 失败则10s后systemd自动重试, 热插可恢复):
 #     1.can0已UP  2.底盘串口/dev/wheeltec_controller  3.工作区已构建
 #     4.无残留rosmaster/roslaunch(防2026-12-10同名互挤的坑)
+#     5.FD125 CAN只读收发探测(12-22新增): can0 UP还须有真实SDO应答，失败报告最后错误。
 #     手柄接收器可选。启动后监听热插拔，无手柄不自动授权服务器。
 #     只启动本体可选 start_all.launch keyboard:=false，与自启整栈二选一。
 #   常用命令:
@@ -151,9 +152,9 @@
 #roslaunch all_control_command mapping.launch mapping_mode:=cartographer
 
 # cartographer 存图: bash ~/wheeltec_robot/src/turn_on_wheeltec_robot/scripts/save_cartographer_map.sh 地图名
-# 导航:       roslaunch navigation.launch map_file:=~/wheeltec_robot/src/turn_on_wheeltec_robot/map/你的地图.yaml
+# 导航:       roslaunch all_control_command navigation.launch map_file:=~/wheeltec_robot/src/turn_on_wheeltec_robot/map/你的地图.yaml
 # 负载高时:   mapping.launch mapping_mode:=karto
-#             navigation.launch local_planner:=dwa
+#             navigation.launch map_file:=现场地图 local_planner:=dwa
 
 # ---------- 重要维护提醒 ----------
 # 本目录多数是[拷贝件],原件在:

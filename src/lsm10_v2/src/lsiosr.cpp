@@ -14,7 +14,7 @@ namespace ls {
  * 单例模式: 获取串口对象的全局唯一实例
  * name:   串口设备路径, 例如 /dev/ttyUSB0
  * speed:  波特率, 例如 460800
- * fd:     已经打开的文件描述符(默认 0 表示尚未打开)
+ * fd:     已经打开的文件描述符(默认 -1 表示尚未打开)
  * 说明:   用 static 局部变量保证对象在整个进程中只被构造一次, 且线程安全
  */
 LSIOSR * LSIOSR::instance(std::string name, int speed, int fd)
@@ -452,11 +452,15 @@ int LSIOSR::init()
 	 * O_NDELAY : 非阻塞方式打开(等价 O_NONBLOCK)
 	 */
 	fd_ = open(port_.c_str(), O_RDWR|O_NOCTTY|O_NDELAY);
-	if (0 < fd_)
+	if (fd_ >= 0)
 	{
 		error_code = 0;
 		/* 打开成功后按 8 数据位 / 无校验 / 1 停止位 配置串口 */
-		setOpt(DATA_BIT_8, PARITY_NONE, STOP_BIT_1);
+		if (setOpt(DATA_BIT_8, PARITY_NONE, STOP_BIT_1) != 0)
+		{
+			close();
+			return -1;
+		}
 		printf("open_port %s  OK !\n", port_.c_str());
 	}
 	else
@@ -472,7 +476,10 @@ int LSIOSR::init()
 /* 关闭串口文件描述符 */
 int LSIOSR::close()
 {
-  ::close(fd_);
+  if (fd_ < 0) return 0;
+  const int result = ::close(fd_);
+  fd_ = -1;
+  return result;
 }
 
 /* 获取当前串口路径 */

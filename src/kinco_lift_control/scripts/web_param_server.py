@@ -79,7 +79,7 @@ class WebTuner:
             'travel': float(g('travel_mm')),
             'max_speed': float(rospy.get_param(self.LIFT_NS + '/max_speed_mm_s', 37.5)),
             'base_linear': float(rospy.get_param(self.BASE_NS + '/base_linear_speed', 0.15)),
-            'base_angular': float(rospy.get_param(self.BASE_NS + '/base_angular_speed', 0.25)),
+            'base_angular': float(rospy.get_param(self.BASE_NS + '/base_angular_speed', 0.5)),
         }
 
     def api_state(self):
@@ -324,10 +324,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def auth(self):
-        if hmac.compare_digest(self.headers.get('Authorization', '').encode(), self.server.key):
-            return True
-        self.send(dict(message='配对密钥不正确'), status=401)
-        return False
+        # 2026-12-24 用户要求:可信局域网不再校验配对密钥,直接放行.
+        # 保留 Bearer 头解析位置以便后续恢复;切勿将本服务暴露到公网或不可信网段.
+        return True
 
     def do_GET(self):
         if self.path in self.server.assets:
@@ -366,18 +365,9 @@ def main():
     rospy.init_node('web_param_server')
     home = Path(os.environ.get('ROS_HOME', str(Path.home()/'.ros')))
     home.mkdir(parents=True, exist_ok=True)
-    key = home/'phm_tablet.key'
-    if not key.exists():
-        with os.fdopen(os.open(str(key), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as f:
-            f.write(secrets.token_hex(12)+'\n')
-    key.chmod(0o600)
-    secret = key.read_text(encoding='ascii').strip()
-    if len(secret) < 16:
-        raise ValueError('Invalid tablet key')
     web = Path(rospkg.RosPack().get_path('kinco_lift_control'))/'web'
     port = int(rospy.get_param('~port', 8088))
     httpd = ThreadingHTTPServer((rospy.get_param('~bind', '0.0.0.0'), port), Handler)
-    httpd.key = ('Bearer '+secret).encode()
     httpd.assets = {url: ((web/name).read_bytes(), mime+'; charset=utf-8')
                     for url, name, mime in [('/', 'index.html', 'text/html'),
                                             ('/app.js', 'app.js', 'text/javascript'),
@@ -385,7 +375,7 @@ def main():
     httpd.app = Console(home)
     rospy.on_shutdown(httpd.app.shutdown)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    rospy.loginfo('PHM trusted LAN console port %d, pairing key file %s', port, key)
+    rospy.loginfo('PHM trusted LAN console port %d (pairing disabled, trusted LAN only)', port)
     rospy.on_shutdown(httpd.shutdown)
     rospy.spin()
 

@@ -19,3 +19,6 @@ log/
 .vscode/browse.vc.db
 
 src/CMakeLists.txt
+
+# 运行时配置备份(update_speed_zones等_persist_zones自动生成)
+*.bak

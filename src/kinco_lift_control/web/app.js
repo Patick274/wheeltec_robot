@@ -147,11 +147,9 @@ function form(title,html,submit,handler){
 $('exit').onclick=()=>dialog.close();
 function pair(){
   if(lease)return tips('请先释放控制');
-  form('连接机器人','<label>机器人配对密钥<input id="secret" type="password" autocomplete="off" required></label><p>在机器人终端查看 <code>cat ~/.ros/phm_tablet.key</code>。仅在受信任的局域网使用。</p>','连接',async()=>{
-    key=$('secret').value.trim();
-    try{await request('state');}catch(e){key='';throw e;}
-    tips('已连接 · 接管后可操作');await poll();
-  });
+  key='lan';
+  (async()=>{try{await request('state');}catch(e){key='';tips('连接失败 · '+e.message);return;}
+    tips('已连接 · 接管后可操作');await poll();})();
 }
 $('pair').onclick=pair;
 $('claim').onclick=async()=>{
@@ -378,3 +376,4 @@ new ResizeObserver(draw).observe(canvas);
 setInterval(poll,220);
 setInterval(heartbeat,90);
 render();
+pair();

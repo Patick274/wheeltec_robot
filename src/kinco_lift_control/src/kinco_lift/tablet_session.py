@@ -13,7 +13,7 @@ def stick(data, linear, angular, neutral=False):
     x, w = axes
     if not neutral and not (x or w):
         raise ValueError('摇杆已回中')
-    return x * min(.15, linear), w * min(.25, angular)
+    return x * min(.15, linear), w * min(.5, angular)
 
 
 class Session:

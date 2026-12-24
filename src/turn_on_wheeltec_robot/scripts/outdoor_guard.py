@@ -250,7 +250,7 @@ def run():
             if not update(lambda ros, now: state.allow(ros, now, source)):
                 return
             # First outdoor trial: preserve curvature at the keyboard starting speeds.
-            scale = max(1.0, math.hypot(x,y)/0.15, abs(w)/0.25)
+            scale = max(1.0, math.hypot(x,y)/0.15, abs(w)/0.5)
             cmd = Twist()
             cmd.linear.x, cmd.linear.y, cmd.angular.z = x/scale, y/scale, w/scale
             out.publish(cmd)

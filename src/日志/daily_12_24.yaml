@@ -1,0 +1,89 @@
+date: '2026-12-24'
+author: KIMI
+scope: 平板控制台Jetson部署+密钥移除+升降柱软下限实测校准+原地旋转速度改0.5
+baseline: main@4a14169 + 工作区新增改动(本提交)
+
+第1段 平板控制台Jetson部署:
+  隔离检查: >-
+    jetson_offline_check.sh --build 首跑 350项中1项失败(test_switch_hysteresis_and_no_stop_before_normal_interior
+    upper_escape_released断言),单独重跑通过;后续4次完整350/350全过,判定为SimulatedCan时序敏感的flaky test,
+    代码本身无bug.隔离构建8个可执行文件+4个网页资源齐.
+  实际工作区部署阻塞: >-
+    catkin_make首跑只构建lsm10_v2,kinco_lift_control被跳过.根因:build/catkin_generated/order_packages.py
+    里whitelisted_packages='lsm10_v2'(12-23雷达修复时的--pkg白名单残留).清空白名单后全量构建成功,
+    TabletLift.srv 5个服务(_JogLift/_MoveLift/_MoveTopHeight/_TabletLift/_UpdateSpeedZones)生成完整,
+    kinco_lift tablet_view/tablet_maps/tablet_session模块通过catkin_python_setup正常import.
+  服务重启: >-
+    wheeltec-joy-robot.service systemctl --user restart,11:08:30启动,8088监听,3个平板服务
+    (/lift/tablet /outdoor_guard/arm_tablet /outdoor_guard/arm_tablet_navigation)在线.
+    HTTP 200返回最新index.html(4926字节).
+  初验: 平板访问http://192.168.31.93:8088/,配对密钥5879a70d4e6cdb54ef83e53f生成于~/.ros/phm_tablet.key.
+
+第2段 移除平板配对密钥(用户要求):
+  需求: 平板不需要密钥直接进入,可信局域网内开放.
+  修改:
+    - web_param_server.py auth()改为直接返回True,移除Bearer校验;main()删除phm_tablet.key生成与读取,
+      日志改为"PHM trusted LAN console port 8088 (pairing disabled, trusted LAN only)".
+    - web/app.js pair()不再弹密钥输入框,自动key='lan'直连;启动末尾自动调用pair()实现打开即连.
+  验证: 无密钥GET / HTTP 200,GET /api/state返回完整状态JSON,POST /api/state到达业务层(返回
+    "请先接管平板控制"是权限提示非认证拦截).
+  风险: 同网段任何人可访问,依赖"可信局域网"前提;HTTP未加密不变.
+
+第3段 升降柱软下限实测校准(用户报"回收不到下限位"):
+  现象: 键盘下行到184538即被"Directional endpoint/limit reached; release arrows."拦截,物理下限位开关未触发.
+  根因: >-
+    keyboard_lower_position_counts=48049(12-18 settle)+停车余量5mm(145636 counts)得软下限锁定线193685;
+    当前位置184538已低于193685,zones.rpm()返回0拒绝下行.物理开关实际触发位置比配置值更高(更远离0点).
+  第1次home_to_lower_limit: >-
+    以cruise=100rpm默认起步,瞬时反馈速度冲到-126.45rpm,超过包络126(=100*1.25+1),
+    抛HomeSupervisionStop并锁存.stop_latched=true home_retryable=true,只下行11790 counts即被拦.
+  速度包络分析: controller.py:696 包络=cruise*1.25+1,对起步过冲敏感.临时改rosparam
+    home_cruise_rpm=50 home_approach_rpm=50(包络变63.5rpm,起步50rpm不会过冲).
+  第1次校准(会话a17b9ecc): >-
+    acknowledge_home_stop确认锁存后,50rpm下home走完全程.监控脚本捕获:trigger=61943 vel=6.48rpm,
+    settle=70188.home完成自动reference_here,position_mm=0.0 keyboard_confirmed=true.
+    yaml更新keyboard_lower_position_counts 48049→70188并补注释.
+  编码器重启漂移: >-
+    systemctl restart后position从70188跳到194922,frame_confirmed=False reference_counts=None.
+    编码器漂移+124734 counts(≈4.28mm),与既有project_lift_encoder_battery记录的"每次启动都漂"一致.
+  第2次校准(会话ce58cc56,用户选A再走一次): >-
+    home_to_lower_limit要求frame_confirmed=true,新会话拒绝.改用recover_to_lower_limit
+    (不要求frame_confirmed,只查zones),50rpm下行50475 counts到144447后抵达下限位,trigger=62890
+    vel=0.61rpm settle=73457.调reference_here建参考(position_mm=0.0),confirm_keyboard_coordinates
+    恢复键盘控制.
+  最终yaml: keyboard_lower_position_counts=73457(当前会话settle),注释补充完整漂移链
+    54908→107778→48049→73457.
+  硬件警示: 编码器每次启动漂移问题仍然存在,电池/X4/线束/CAN终端电阻待查,这是最高优先硬件排查项.
+
+第4段 平板实机测试反馈(用户):
+  连接: 整体可用,偶尔断连(需后续诊断心跳/网络/平板休眠).
+  摇杆: 控制不灵活,怀疑死区或映射曲线;硬件上机器人太重导致原地旋转转不动.
+  要求: 原地旋转速度上限从0.25改到0.5 rad/s.
+
+第5段 原地旋转角速度上限0.25→0.5:
+  背景: 0.25 rad/s对当前车重不足以克服静摩擦,实测原地旋转失败.
+  改动(5处,仅手动链路,不动TEB/DWA导航规划器):
+    - kinco_lift_control/src/kinco_lift/tablet_session.py:16 平板摇杆stick() w*min(.25,angular)→w*min(.5,angular)(硬编码上限).
+    - turn_on_wheeltec_robot/scripts/outdoor_guard.py:253 守卫层缩放abs(w)/0.25→abs(w)/0.5.
+    - all_control_command/config/base_speeds.yaml base_angular_speed 0.25→0.5.
+    - kinco_lift_control/scripts/web_param_server.py:82 base_angular_speed默认值0.25→0.5.
+    - kinco_lift_control/scripts/combined_keyboard.py:69 base_angular_speed默认值0.25→0.5.
+    - kinco_lift_control/cfg/BaseSpeed.cfg dynamic_reconfigure默认0.25→0.5.
+  部署: catkin_make -j2重建BaseSpeed动态配置,rosparam set /combined_keyboard/base_angular_speed 0.5,
+    systemctl --user restart wheeltec-joy-robot.service.
+  验证: curl /api/state返回params.base_angular=0.5,8088正常监听,平板API已生效.
+  未改: teb_local_planner_params.yaml max_vel_theta=0.25 / dwa_local_planner_params.yaml max_vel_theta=0.25
+    (导航自动模式上限,用户未要求;导航规划器如要提速度需单独评估停车距离).
+
+当前状态:
+  - 平板http://192.168.31.93:8088/无密钥直连,自动pair.
+  - 升降柱在物理下限位,position_mm=0.0,keyboard_confirmed=true,frame_confirmed=true,lower_limit=true.
+  - 软下限73457,余量5mm内缩;重启后需重新走recover_to_lower_limit+reference_here校准.
+  - 平板角速度上限0.5 rad/s生效.
+
+待办:
+  - 平板偶发断连诊断(心跳0.30s超时/网络抖动/平板休眠策略).
+  - 摇杆灵活性(死区12%是否过大,映射曲线是否需要非线性).
+  - 编码器漂移硬件根因排查(电池电压/X4接头/线束/CAN终端电阻).
+  - TEB/DWA规划器max_vel_theta是否同步到0.5待导航实测后决定.
+  - home_cruise_rpm yaml默认100是否降到50(避免起步过冲拦截)待CODEX复盘.

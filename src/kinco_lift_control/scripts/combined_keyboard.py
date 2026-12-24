@@ -66,7 +66,7 @@ class CombinedKeyboard:
         self.direction, self.last_arrow, self.escape_time = 0, None, None
         # 底盘状态(初值与turtlebot_teleop_key一致)
         self.speed, self.turn = checked_speeds(rospy.get_param('~base_linear_speed', 0.15),
-                                               rospy.get_param('~base_angular_speed', 0.25))
+                                               rospy.get_param('~base_angular_speed', 0.5))
         self.base_x, self.base_th, self.last_move = 0.0, 0.0, None
         self.control_speed, self.control_turn = 0.0, 0.0
         self.base_active = False

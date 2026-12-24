@@ -18,6 +18,19 @@ class GamepadTests(unittest.TestCase):
         self.assertEqual([n.get('type') for n in standby.iter('node')], ['combined_keyboard.py'])
         self.assertFalse(list(standby.iter('include')))
 
+    def test_autostart_exposes_only_one_tablet_console(self):
+        pkg = Path(__file__).resolve().parents[2] / 'all_control_command'
+        wrapper = (pkg / 'scripts/start_joy_robot.sh').read_text(encoding='utf8')
+        self.assertIn('exec roslaunch all_control_command start_all_joy.launch web:=true', wrapper)
+        for name, default in [('start_all_joy', 'true'), ('start_all', '$(arg keyboard)')]:
+            launch = ET.parse(pkg / 'launch' / (name + '.launch'))
+            self.assertEqual(launch.find("arg[@name='web']").get('default'), default)
+            nodes = launch.findall("node[@type='web_param_server.py']")
+            self.assertEqual(len(nodes), 1)
+            self.assertEqual(nodes[0].get('if'), '$(arg web)')
+            self.assertEqual(nodes[0].get('respawn'), 'true')
+            self.assertEqual(nodes[0].find("param[@name='port']").get('value'), '8088')
+
     def test_gamepad_is_optional_for_robot_preflight(self):
         src = Path(__file__).resolve().parents[2]
         launch = ET.parse(src / 'wheeltec_joy_control/launch/joy_data.launch')

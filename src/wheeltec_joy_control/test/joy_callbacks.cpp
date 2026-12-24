@@ -387,7 +387,16 @@ int main(int argc,char** argv) {
   msg.axes[1]=1; msg.axes[5]=-1; frame();
   if(speed<=0 || direction!=1) return 3;
   if(name=="fixed_diff"){
-    msg.axes[5]=0; msg.axes[0]=1; frame();
+    msg.axes[5]=0; msg.axes[1]=0; msg.axes[0]=1; frame();
+    if(speed!=0 || liny!=0 || angz<=0) return 21;
+    const double full=angz;
+    msg.axes[0]=-1; frame();
+    if(speed!=0 || liny!=0 || angz!=-full) return 22;
+    msg.axes[0]=0.5; msg.axes[1]=-0.5; frame();
+    if(speed>=0 || liny!=0 || angz!=full/2) return 23;
+    const double half_back=speed;
+    msg.axes[1]=1; msg.axes[0]=1; frame();
+    if(speed!=-2*half_back || angz!=full) return 24;
     const size_t before=calls.size();
     for(int key : {0,1,3}){
       press(key);

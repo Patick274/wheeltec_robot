@@ -1,0 +1,9 @@
+string session_id
+string operation
+string command
+float64 sent
+float64 height_mm
+float64 speed_mm_s
+---
+bool success
+string message

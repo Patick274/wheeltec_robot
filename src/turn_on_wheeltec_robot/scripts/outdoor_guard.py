@@ -18,10 +18,14 @@ class Admission:
         self.mode = 'manual'
         self.reason = 'startup'
         self.goal = None
+        self.tablet = False
+        self.pulse_at = -math.inf
+        self.operation = None
 
     def stop(self, reason):
         self.mode, self.reason, self.goal = 'manual', reason, None
         self.cmd_at = -math.inf
+        self.tablet, self.operation = False, None
 
     def scan(self, msg, ros, now):
         self.check(ros, now)
@@ -56,6 +60,11 @@ class Admission:
         if not key or not self.armed_stamp < created <= stamp or self.goal not in (None, key):
             self.stop('old or replaced goal')
             return
+        if self.tablet and self.operation is None:
+            return
+        if self.tablet and key != 'tablet-' + self.operation:
+            self.stop('unexpected tablet goal')
+            return
         self.goal = key
 
     def manual(self, now, reason='manual takeover'):
@@ -88,7 +97,7 @@ class Admission:
             healthy = (status['connected'] is True and status['feedback_valid'] is True
                        and status['error_status'] == status['error_status2'] == 0
                        and status['stop_latched'] is False and not status['can_reconnect_pending']
-                       and not status['home_active'] and not status['recovering']
+                       and not status.get('tablet_active') and not status['home_active'] and not status['recovering']
                        and not status['upper_escape_phase'] and not status['stopping']
                        and (status['drive_enabled'] is False or
                             (status['drive_enabled'] is True and status['enabled'] is True)))
@@ -121,7 +130,7 @@ class Admission:
         return ''
 
     def arm(self, ros, now, mode='navigation'):
-        if mode not in ('navigation', 'remote') or self.mode != 'manual':
+        if mode not in ('navigation', 'remote', 'tablet') or self.mode != 'manual':
             return False
         self.reason = self.health_reason(ros, now)
         if now-self.manual_at <= 0.5:
@@ -142,6 +151,8 @@ class Admission:
         reason = self.health_reason(ros, now)
         if reason:
             self.stop(reason)
+        elif self.tablet and now - self.pulse_at > 0.30:
+            self.stop('tablet heartbeat timeout')
         elif self.mode == 'navigation' and not self.status_ok(ros, now):
             self.stop('status timeout')
         elif self.cmd_at != -math.inf and now-self.cmd_at > 0.3:
@@ -151,7 +162,7 @@ class Admission:
 
     def allow(self, ros, now, source='navigation'):
         self.check(ros, now)
-        if self.mode != source or source not in ('navigation', 'remote'):
+        if self.mode != source or source not in ('navigation', 'remote', 'tablet'):
             return False
         if source == 'navigation' and self.goal is None:
             return False
@@ -161,6 +172,7 @@ class Admission:
 
 def run():
     import rospy
+    from kinco_lift.keyboard_permit import ManualPermit
     from actionlib_msgs.msg import GoalID, GoalStatus, GoalStatusArray
     from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
     from nav_msgs.msg import Odometry
@@ -171,6 +183,7 @@ def run():
     rospy.init_node('outdoor_guard')
     lock = threading.RLock()
     state = Admission()
+    permit = ManualPermit(rospy)
     out = rospy.Publisher('/cmd_vel_nav_checked', Twist, queue_size=1)
     cancel = rospy.Publisher('/move_base/cancel', GoalID, queue_size=1)
     report = rospy.Publisher('~state', String, queue_size=1, latch=True)
@@ -180,6 +193,8 @@ def run():
         nonlocal last_report
         with lock:
             old = state.mode
+            if state.tablet and state.permit_generation != permit.snapshot()[0]:
+                state.stop('gamepad takeover or permission expired')
             result = fn(*args, rospy.Time.now().to_sec(), time.monotonic())
             if old != 'manual' and state.mode == 'manual':
                 out.publish(Twist())
@@ -194,12 +209,22 @@ def run():
     def takeover(*_):
         update(lambda ros, now: state.manual(now))
 
-    def service(req, mode):
-        if not req.data:
-            takeover()
-            return SetBoolResponse(True, 'disarmed')
+    def service(req, mode, tablet=False):
         with lock:
+            if not req.data:
+                if not tablet:
+                    takeover()
+                elif state.tablet and state.mode == mode:
+                    update(lambda ros, now: state.stop('disarmed'))
+                return SetBoolResponse(True, 'disarmed')
+            if tablet:
+                grant, blocked = permit.snapshot()
+                if grant is None:
+                    return SetBoolResponse(False, blocked)
             ok = update(lambda ros, now: state.arm(ros, now, mode))
+            if ok and tablet:
+                state.permit_generation = grant
+                state.tablet, state.pulse_at = True, state.armed_at
             return SetBoolResponse(ok, 'armed: '+mode if ok else state.mode+' / '+state.reason)
 
     def status(msg):
@@ -230,6 +255,32 @@ def run():
             cmd.linear.x, cmd.linear.y, cmd.angular.z = x/scale, y/scale, w/scale
             out.publish(cmd)
 
+    def tablet_pulse(msg):
+        # The web process shares this host's monotonic clock. No buffered/replayed commands.
+        with lock:
+            if not state.tablet:
+                return
+            update(state.check)
+            if not state.tablet:
+                return
+            try:
+                data = json.loads(msg.data)
+                stamp, op = data['at'], data['op']
+                if (not isinstance(op, str) or not op or data['kind'] != state.mode
+                        or state.operation not in (None, op) or stamp <= state.pulse_at
+                        or not 0 <= time.monotonic()-stamp <= .25):
+                    return
+                state.operation, state.pulse_at = op, stamp
+                if state.mode == 'tablet':
+                    cmd = Twist()
+                    cmd.linear.x, cmd.angular.z = float(data['x']), float(data['w'])
+                    command(cmd, 'tablet')
+            except (KeyError, ValueError, TypeError, OverflowError):
+                update(lambda ros, now: state.stop('invalid tablet pulse'))
+
+    rospy.Subscriber('/tablet/pulse', String, tablet_pulse, queue_size=1)
+    rospy.Service('~arm_tablet', SetBool, lambda req: service(req, 'tablet', True))
+    rospy.Service('~arm_tablet_navigation', SetBool, lambda req: service(req, 'navigation', True))
     rospy.Subscriber('/scan', LaserScan, lambda m: update(state.scan, m), queue_size=1)
     rospy.Subscriber('/odom', Odometry, lambda m: update(state.odometry, m), queue_size=1)
     rospy.Subscriber('/lift/status', String, lambda m: update(state.lift, m.data), queue_size=1)

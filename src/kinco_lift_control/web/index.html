@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>PHM · 轮式升降机</title>
+<link rel="stylesheet" href="app.css">
+<script defer src="app.js"></script>
+</head>
+<body>
+<header>
+  <div class="logo"><svg viewBox="0 0 36 36"><path d="M5 24h26M10 18l16-8M10 10l16 8M8 6h20"/><circle cx="10" cy="30" r="2"/><circle cx="26" cy="30" r="2"/></svg></div>
+  <strong>PHM <span>轮式升降机</span></strong>
+  <button id="pair" class="flat"><i id="wifi"></i><span id="connection">连接设备</span></button>
+  <div class="spacer"></div>
+  <button id="settings" class="flat"><svg viewBox="0 0 24 24"><path d="M4 7h5m4 0h7M4 17h9m4 0h3"/><circle cx="11" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>调参</button>
+  <button id="claim" class="primary">接管控制</button>
+  <button id="stop" class="red"><b></b>停止</button>
+</header>
+<main>
+<section id="mapping">
+ <div class="section-title"><h2>实时地图</h2><span id="mode" class="tag">待机</span><div class="spacer"></div>
+ <button id="lidar">开启雷达</button><button id="mappingBtn" class="primary">开始建图</button><button id="navBtn">导航</button></div>
+ <div class="viewport">
+  <canvas id="map"></canvas>
+  <div id="legend"><span><i></i>机器人</span><span><i></i>激光</span><span><i></i>路径</span></div>
+  <div id="layers"><button id="fit" title="地图全览">⛶</button><button id="plus">＋</button><button id="minus">−</button></div>
+  <div id="empty"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42"/><circle cx="50" cy="50" r="28"/><circle cx="50" cy="50" r="14"/><path d="M50 50L79 20A42 42 0 0 1 92 50Z"/><circle cx="50" cy="50" r="3"/></svg><h3>等待地图数据</h3><p id="hint">连接机器人后，开始建图或载入已有地图</p></div>
+  <div id="scale"></div>
+  <span id="pose"></span>
+ </div>
+ <div id="monitor">
+ <div class="ownership"><span>控制权</span><strong id="owner">未连接</strong></div>
+ <div id="navTools" hidden>
+  <button id="initial">设初始位姿</button><button id="goal">设目标点</button>
+  <button id="send" class="primary">确认发送</button><button id="cancel">取消导航</button>
+  <small id="guide">在地图上拖出箭头指定位置和朝向</small>
+ </div>
+ <div class="stats"><div>雷达 <strong id="scan">—</strong></div><div>定位 <strong id="tf">—</strong></div><div>升降总线 <strong id="can">—</strong></div><div>上 / 下限位 <strong id="limits">—</strong></div></div>
+ <div id="feed" role="status"><span id="message">等待配对</span><small id="detail"></small></div>
+ </div>
+</section>
+<section class="base">
+ <div class="section-title"><h2>差速行驶</h2><span>从中心拖动 · 松手停车</span></div>
+ <div class="drive">
+  <div id="stick" role="group" aria-label="行驶摇杆，向上前进，向下后退，左右原地旋转">
+   <svg viewBox="0 0 200 200" aria-hidden="true">
+    <circle cx="100" cy="100" r="76"/><circle cx="100" cy="100" r="46"/>
+    <path d="M100 24v152M24 100h152"/>
+    <path d="M93 17l7-7 7 7M93 183l7 7 7-7M17 93l-7 7 7 7M183 93l7 7-7 7"/>
+   </svg>
+   <div id="knob"><span></span></div>
+  </div>
+  <div class="meters">
+   <div><span>实测线速度</span><strong id="v">—</strong> m/s</div>
+   <div><span>实测角速度</span><strong id="w">—</strong> rad/s</div>
+   <button id="padStop"><b></b>停车</button>
+  </div>
+ </div>
+</section>
+<section class="lift">
+ <div class="section-title"><h2>升降柱</h2><span class="tag" id="enabled">待连接</span><div class="spacer"></div><button id="power">使能</button></div>
+ <div class="height"><div><small>伸出高度</small><div><strong id="height">—</strong> mm</div></div><div><small>顶部高度</small><div><strong id="top">—</strong> m</div></div><div><small>转速</small><div><strong id="rpm">—</strong> rpm</div></div></div>
+ <progress id="meter" value="0" max="100"></progress>
+ <div class="jog"><button data-lift="up">↑　按住上升</button><button data-lift="down">↓　按住下降</button></div>
+ <div class="target"><label><select id="units" aria-label="目标高度基准"><option value="mm">目标伸出 mm</option><option value="m">顶部总高 m</option></select><input id="target" type="number" min="0" step="0.1" placeholder="输入高度"></label><label>速度 mm/s<input id="speed" type="number" min=".1" step=".1" value="10"></label><button id="go" class="primary">定位</button></div>
+ <small id="liftInfo">手动模式按住升降，定位模式输入目标高度</small>
+</section>
+</main>
+<dialog id="dialog"><form id="form">
+ <div class="section-title"><h2 id="title"></h2><div class="spacer"></div><button id="exit" type="button" aria-label="关闭">×</button></div>
+ <div id="fields"></div><p id="error"></p>
+ <button id="submit" class="primary">确认</button>
+</form></dialog>
+</body></html>

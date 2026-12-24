@@ -20,10 +20,12 @@ from std_msgs.msg import Bool, Float64, Int8, String, UInt64, Time
 from std_srvs.srv import SetBool, SetBoolResponse, Trigger, TriggerResponse
 from kinco_lift_control.srv import MoveLift, MoveLiftResponse, JogLift, JogLiftResponse
 from kinco_lift_control.srv import MoveTopHeight, MoveTopHeightResponse
+from kinco_lift_control.srv import TabletLift, TabletLiftResponse
 from kinco_lift_control.srv import UpdateSpeedZones, UpdateSpeedZonesResponse
 from kinco_lift.canopen import CanError, SdoClient, SocketCan
 from kinco_lift.controller import LiftConfig, LiftController, LiftError, LiftReject
 from kinco_lift.interlock import ParkingInterlock
+from kinco_lift.keyboard_permit import ManualPermit
 from kinco_lift import persist
 from kinco_lift.exit_trace import record, run_traced
 from kinco_lift.simulator import SimulatedCan
@@ -40,6 +42,8 @@ class LiftNode:
         self.home_id = None
         self.interrupted_home_id = None
         self.last_manual_input = None
+        self.tablet_op = None
+        self.tablet_stamp = self.tablet_blocked = -float('inf')
         self.joy_lease_at = None
         self.joy_owned_home = False
         self.can_retry_at = None
@@ -103,12 +107,17 @@ class LiftNode:
                                         Twist, self.cmd_cb, queue_size=1)
         self.base_request_sub = rospy.Subscriber('~base_motion_request', UInt64,
                                                  self.base_request_cb, queue_size=1, tcp_nodelay=True)
+        self.tablet_permit, self.tablet_grant = ManualPermit(rospy), None
+        self.tablet_pulses = rospy.Subscriber('/tablet/pulse', String, self.tablet_pulse, queue_size=1)
+        self.tablet_manual = rospy.Subscriber('/manual/joy_intent', Time, self.manual_takeover, queue_size=1)
+        self.tablet_teleop = rospy.Subscriber('/cmd_vel_teleop', Twist, self.manual_takeover, queue_size=1)
         self.keyboard_sub = rospy.Subscriber('~keyboard_command', Int8,
                                              self.keyboard_cb, queue_size=1, tcp_nodelay=True)
         self.joy_lease_sub = rospy.Subscriber('~joy_home_lease', Time,
                                               self.joy_lease_cb, queue_size=1, tcp_nodelay=True)
         # 私有名称~会随launch中的节点名lift展开为/lift/enable等.
         self.services = [
+            rospy.Service('~tablet', TabletLift, self.tablet),
             rospy.Service('~enable', SetBool, self.enable),
             rospy.Service('~stop', Trigger, self.stop),
             rospy.Service('~reset_fault', Trigger, self.reset),
@@ -353,6 +362,7 @@ class LiftNode:
             return TriggerResponse(ok, '坐标核验 | {} | {}'.format(message, self.feedback_detail()))
 
     def keyboard_stop(self, req):
+        self.manual_takeover(req)
         ok, message = self._run(self.axis.operator_halt)
         return TriggerResponse(ok, 'Halt requested; confirm actual standstill in /lift/status.' if ok else message)
 
@@ -417,8 +427,94 @@ class LiftNode:
         config['stop_margin_mm'] = zones.margin_mm
         return config
 
+    def end_tablet(self):
+        if self.tablet_op:
+            self.tablet_op = None
+            self.axis.operator_halt()
+
+    def manual_takeover(self, _):
+        with self.action_lock:
+            self.tablet_blocked = time.monotonic()
+            if self.tablet_op:
+                self._run(self.end_tablet)
+
+    def tablet(self, req):
+        """Same-host requests only. Preparation never starts a move or resets a fault."""
+        def execute():
+            axis, cmd, now = self.axis, req.command, time.monotonic()
+            if req.session_id != self.session_id or not req.operation:
+                raise LiftReject('升降会话已改变，请刷新状态')
+            if cmd == 'halt':
+                if self.tablet_op == req.operation:
+                    self.end_tablet()
+                return
+            grant, blocked = self.tablet_permit.snapshot()
+            if grant is None:
+                raise LiftReject(blocked)
+            if not 0 <= now-req.sent <= .25 or req.sent <= self.tablet_stamp:
+                raise LiftReject('平板指令过期')
+            self.tablet_stamp = req.sent
+            if now-self.tablet_blocked < .6 or self.tablet_op or axis.busy or axis.stopping:
+                raise LiftReject('人工接管或升降尚未停止')
+            reason = self.parking.reason()
+            if reason:
+                raise LiftReject(reason)
+            if axis.latched or axis.recovering or axis.upper_escape_phase or axis.home_active:
+                raise LiftReject('故障、回位或恢复中，禁止平板接管')
+            if cmd == 'disable':
+                axis.disable()
+                return
+            if cmd in ('manual', 'position'):
+                if axis.armed:
+                    raise LiftReject('切换模式前请先停稳，确认支撑后单独失能')
+                axis.confirm_keyboard_coordinates()
+                axis.enable(keyboard=cmd == 'manual')
+                return
+            if cmd not in ('up', 'down', 'target') or not axis.armed:
+                raise LiftReject('请先选择升降模式并使能')
+            if cmd == 'target':
+                axis.move(req.height_mm, req.speed_mm_s)
+            else:
+                if axis.control_mode != 3:
+                    raise LiftReject('请先选择手动模式')
+                axis.keyboard_command(0)
+                axis.keyboard_command(1 if cmd == 'up' else -1)
+                if not axis.key_direction:
+                    raise LiftReject(axis.last_error or '限位或未停稳')
+            self.tablet_op, self.tablet_kind = req.operation, cmd
+            self.tablet_grant = grant
+            if grant != self.tablet_permit.snapshot()[0]:
+                self.end_tablet()
+                raise LiftReject('手柄已接管或仲裁中断')
+
+        return TabletLiftResponse(*self._run(execute))
+
+    def tablet_pulse(self, msg):
+        try:
+            data = json.loads(msg.data)
+            stamp, op, kind = float(data['at']), data['op'], data['kind']
+        except (TypeError, KeyError, ValueError, OverflowError):
+            return
+        with self.action_lock:
+            now = time.monotonic()
+            if (not self.tablet_op or op != self.tablet_op or kind != self.tablet_kind
+                    or not 0 <= now-stamp <= .25 or stamp <= self.tablet_stamp
+                    or self.tablet_permit.snapshot()[0] != self.tablet_grant
+                    or now-self.tablet_stamp > .35 or self.parking.reason()):
+                return
+            self.tablet_stamp = stamp
+            if kind != 'target':
+                if not self.axis.key_direction or self.axis.neutral_required:
+                    self.tablet_op = None
+                elif not self._run(lambda: self.axis.keyboard_command(1 if kind == 'up' else -1))[0]:
+                    self._run(self.end_tablet)
+
     def keyboard_cb(self, msg):
         with self.action_lock:
+            if msg.data:
+                self.manual_takeover(msg)
+            elif self.tablet_op:
+                return  # idle keyboard neutral; explicit keyboard_stop still preempts
             self.last_manual_input = time.monotonic()
             self._run(lambda: self.axis.keyboard_command(msg.data))
 
@@ -502,7 +598,8 @@ class LiftNode:
         status = self.axis.status()
         actual_limit = (self.cfg.velocity_raw(self.cfg.moving_max_rpm) if self.cfg.counts > 0 else None)
         base_permitted = self.base_permission(status)
-        status.update(session_id=self.session_id, home_id=self.home_id,
+        status.update(tablet_active=bool(self.tablet_op), tablet_operation=self.tablet_op,
+                      session_id=self.session_id, home_id=self.home_id,
                       interrupted_home_id=self.interrupted_home_id,
                       can_recovery_state=self.can_recovery_state,
                       can_recovery_attempts=self.can_recovery_attempts,
@@ -566,12 +663,20 @@ class LiftNode:
         if not axis.sdo.poisoned:
             try:
                 axis.poll()
+                if self.tablet_op:
+                    if not axis.armed or axis.latched or (self.tablet_kind == 'target' and not axis.busy):
+                        self.tablet_op = None
+                    elif (self.tablet_permit.snapshot()[0] != self.tablet_grant
+                          or time.monotonic()-self.tablet_stamp > .35 or self.parking.reason()
+                          or (self.tablet_kind != 'target' and not axis.key_direction)):
+                        self.end_tablet()
             except (CanError, OSError, LiftError) as exc:
                 axis.fail(exc)
                 rospy.logerr_throttle(2.0, 'Lift stopped/locked: %s', exc)
             if not axis.sdo.poisoned:
                 return
         now = time.monotonic()
+        self.tablet_op = None
         if self.can_recovery_state == 'online':
             axis.fail(CanError(axis.sdo.poison_reason or 'CAN session invalid'))
             self.base_motion_requested = self.base_auto_hold = False

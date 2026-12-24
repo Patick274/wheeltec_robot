@@ -42,7 +42,7 @@ def ros_stubs(params):
         'std_srvs.srv': ['SetBool', 'SetBoolResponse', 'Trigger', 'TriggerResponse'],
         'kinco_lift_control.srv': ['MoveLift', 'MoveLiftResponse', 'JogLift', 'JogLiftResponse',
                                  'MoveTopHeight', 'MoveTopHeightResponse',
-                                 'UpdateSpeedZones', 'UpdateSpeedZonesResponse'],
+                                 'UpdateSpeedZones', 'UpdateSpeedZonesResponse', 'TabletLift', 'TabletLiftResponse'],
     }
     for module_name, names in groups.items():
         parent_name = module_name.split('.')[0]
@@ -92,6 +92,69 @@ class NodeWiringTests(unittest.TestCase):
     def tearDown(self):
         self.node.shutdown()
         self.module_patch.stop()
+
+    def tablet(self, command, **changes):
+        import time
+        time.sleep(.02)  # distinct arrivals even with coarse Windows monotonic ticks
+        permit = self.node.tablet_permit
+        permit.ros.Time = Mock()
+        stamp = time.monotonic_ns()
+        permit.ros.Time.now.return_value.to_nsec.return_value = stamp
+        permit.receive(types.SimpleNamespace(data=types.SimpleNamespace(to_nsec=lambda: stamp)))
+        args = dict(operation='a1', session_id=self.node.session_id, command=command,
+                    sent=time.monotonic(), height_mm=100, speed_mm_s=10)
+        args.update(changes)
+        return self.node.tablet(types.SimpleNamespace(**args))
+
+    def test_tablet_manual_cannot_replay_after_takeover(self):
+        n = self.node
+        self.assertFalse(self.tablet('manual', sent=0).success)
+        self.assertFalse(self.tablet('manual', session_id='old').success)
+        self.assertTrue(self.tablet('manual').success)
+        self.assertTrue(self.tablet('up').success)
+        self.assertGreater(n.axis.command_rpm, 0)
+        n.keyboard_cb(Message(0))
+        self.assertGreater(n.axis.command_rpm, 0)
+        n.manual_takeover(None)
+        self.assertEqual(n.axis.command_rpm, 0)
+        self.assertIsNone(n.tablet_op)
+        self.assertFalse(self.tablet('up').success)
+        self.assertTrue(n.axis.armed)
+
+    def test_tablet_position_halts_if_browser_or_server_dies(self):
+        n = self.node
+        n.cfg.travel = 4190
+        self.assertTrue(self.tablet('position').success)
+        self.assertFalse(self.tablet('target', height_mm=5000).success)
+        reply = self.tablet('target')
+        self.assertTrue(reply.success, reply.message)
+        self.assertAlmostEqual(n.axis.target_mm, 100, places=4)
+        n.tablet_stamp -= .5
+        n.poll_once()
+        self.assertIsNone(n.tablet_op)
+        self.assertTrue(n.axis.position_halted)
+        self.assertIsNone(n.axis.target_mm)
+
+    def test_tablet_lift_stops_on_centered_gamepad_connection(self):
+        n = self.node
+        self.assertTrue(self.tablet('manual').success)
+        self.assertTrue(self.tablet('up').success)
+        n.tablet_permit.receive(types.SimpleNamespace(data=types.SimpleNamespace(to_nsec=lambda: 0)))
+        n.poll_once()
+        self.assertIsNone(n.tablet_op)
+        self.assertEqual(n.axis.command_rpm, 0)
+        self.assertTrue(n.axis.armed)
+
+    def test_tablet_manual_watchdog_cannot_be_revived_by_late_pulse(self):
+        import time
+        n = self.node
+        self.assertTrue(self.tablet('manual').success)
+        self.assertTrue(self.tablet('up').success)
+        n.tablet_stamp -= .5
+        n.tablet_pulse(Message(json.dumps(dict(op='a1', kind='up', at=time.monotonic()))))
+        n.poll_once()
+        self.assertIsNone(n.tablet_op)
+        self.assertEqual(n.axis.command_rpm, 0)
 
     def test_new_interfaces_registered(self):
         names = [call.args[0] for call in self.ros.Service.call_args_list]

@@ -1,102 +1,28 @@
 #!/usr/bin/env python3
-"""Web调参界面:手机/电脑浏览器访问 http://<jetson_ip>:8088.
-
-零依赖(标准库http.server),仅局域网使用(无认证).
-GET / 页面, GET /api/state 当前参数+锁定状态, POST /api/lift 升降速度区, POST /api/base 底盘速度.
-升降持久化由lift服务端写回lift.yaml;底盘set_param后combined_keyboard自动写base_speeds.yaml.
-"""
+"""Authenticated LAN console for the existing ROS1 robot stack."""
+import hmac
 import json
 import math
+import os
+from pathlib import Path
+import secrets
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import rospkg
 import rospy
-from std_msgs.msg import String
-from kinco_lift_control.srv import UpdateSpeedZones
+import yaml
+from geometry_msgs.msg import Twist
+from std_msgs.msg import String, Int8, Time
+from std_srvs.srv import SetBool
+from kinco_lift_control.srv import TabletLift, UpdateSpeedZones
 from kinco_lift.teleop import SpeedZones
-
-HTML = """<!DOCTYPE html>
-<html lang="zh">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>升降柱+底盘 参数设置</title>
-<style>
-body{font-family:sans-serif;margin:12px;background:#1b1f24;color:#e6edf3;max-width:640px}
-h2{font-size:1.1em}
-.card{background:#242a31;border-radius:8px;padding:10px 12px;margin:8px 0}
-.row{display:flex;align-items:center;gap:8px;margin:10px 0}
-label{flex:0 0 11em;font-size:.9em}
-input[type=range]{flex:1}
-input[type=number]{width:6.5em;font-size:1em;background:#0d1117;color:#e6edf3;border:1px solid #444;border-radius:4px;padding:2px 4px}
-button{font-size:1.05em;padding:8px 22px;border:none;border-radius:6px;background:#238636;color:#fff;cursor:pointer}
-button:disabled{background:#555;cursor:not-allowed}
-#status{font-size:.9em;padding:6px 8px;border-radius:6px;background:#0d1117}
-#status.lock{color:#f0883e}#status.ok{color:#3fb950}
-#msg{min-height:1.4em;font-size:.9em;color:#f0883e}
-.unit{font-size:.8em;color:#8b949e;width:3.5em}
-</style>
-</head>
-<body>
-<h2>升降柱 + 底盘 参数设置</h2>
-<div id="status">加载中…</div>
-<div class="card">
-<h2>升降速度区 <span style="font-size:.7em;color:#8b949e">(锁定/使能中禁止保存)</span></h2>
-<div class="row"><label>快速 cruise</label><input type="range" id="fast_r" min="10" max="1000" step="10" oninput="sync('fast',this.value)"><input type="number" id="fast" step="10" oninput="sync('fast_r',this.value);dirty()"><span class="unit">rpm</span></div>
-<div class="row"><label>慢速 approach</label><input type="range" id="slow_r" min="1" max="1000" step="1" oninput="sync('slow',this.value)"><input type="number" id="slow" step="1" oninput="sync('slow_r',this.value);dirty()"><span class="unit">rpm</span></div>
-<div class="row"><label>上行降速距上限位</label><input type="range" id="up_r" min="1" max="500" step="0.5" oninput="sync('up',this.value)"><input type="number" id="up" step="0.5" oninput="sync('up_r',this.value);dirty()"><span class="unit">mm</span></div>
-<div class="row"><label>下行降速距下限位</label><input type="range" id="down_r" min="1" max="500" step="0.5" oninput="sync('down',this.value)"><input type="number" id="down" step="0.5" oninput="sync('down_r',this.value);dirty()"><span class="unit">mm</span></div>
-<div class="row"><label>停止余量</label><input type="range" id="margin_r" min="0.5" max="100" step="0.5" oninput="sync('margin',this.value)"><input type="number" id="margin" step="0.5" oninput="sync('margin_r',this.value);dirty()"><span class="unit">mm</span></div>
-<div class="row"><button id="saveLift" onclick="saveLift()">保存升降速度区</button></div>
-</div>
-<div class="card">
-<h2>底盘速度</h2>
-<div class="row"><label>线速度 linear</label><input type="range" id="lin_r" min="0.01" max="1.0" step="0.01" oninput="sync('lin',this.value)"><input type="number" id="lin" step="0.01" oninput="sync('lin_r',this.value);dirty()"><span class="unit">m/s</span></div>
-<div class="row"><label>角速度 angular</label><input type="range" id="ang_r" min="0.01" max="2.0" step="0.01" oninput="sync('ang',this.value)"><input type="number" id="ang" step="0.01" oninput="sync('ang_r',this.value);dirty()"><span class="unit">rad/s</span></div>
-<div class="row"><button onclick="saveBase()">保存底盘速度</button></div>
-</div>
-<div id="msg"></div>
-<script>
-let st=null, edited=false;
-function sync(a,v){document.getElementById(a).value=v; edited=true;}
-function dirty(){edited=true;}
-function v(id){return parseFloat(document.getElementById(id).value);}
-function set(id,x){document.getElementById(id).value=x; const r=document.getElementById(id+'_r'); if(r) r.value=x;}
-async function poll(){
-  try{
-    const r=await fetch('/api/state'); st=await r.json();
-    const el=document.getElementById('status');
-    if(st.error){el.textContent='lift节点未启动: '+st.error; el.className=''; return;}
-    el.textContent=(st.locked?'[锁定:'+st.lock_reason+'] ':'[可编辑] ')+
-      'enabled='+st.enabled+' busy='+st.busy+' vel='+st.vel_rpm.toFixed(1)+'rpm pos='+(st.position_mm==null?'?':st.position_mm.toFixed(1))+'mm';
-    el.className=st.locked?'lock':'ok';
-    document.getElementById('saveLift').disabled=st.locked;
-    if(!edited){
-      set('fast',st.fast); set('slow',st.slow); set('up',st.up_mm); set('down',st.down_mm);
-      set('margin',st.margin); set('lin',st.base_linear); set('ang',st.base_angular);
-    }
-  }catch(e){document.getElementById('status').textContent='连接失败: '+e;}
-}
-async function post(url,body){
-  const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  return await r.json();
-}
-async function saveLift(){
-  const res=await post('/api/lift',{fast:v('fast'),slow:v('slow'),up_mm:v('up'),down_mm:v('down'),margin:v('margin')});
-  document.getElementById('msg').textContent=(res.success?'已热更新并持久化':'拒绝: '+res.message);
-  if(res.success) edited=false;
-}
-async function saveBase(){
-  const res=await post('/api/base',{linear:v('lin'),angular:v('ang')});
-  document.getElementById('msg').textContent=(res.success?'底盘已保存(约1s生效,yaml自动持久化)':'拒绝: '+res.message);
-  if(res.success) edited=false;
-}
-setInterval(poll,1000); poll();
-</script>
-</body>
-</html>
-"""
+from kinco_lift.keyboard_permit import ManualPermit
+from kinco_lift.tablet_session import Session, stick
+from kinco_lift.tablet_maps import Overlay
+from kinco_lift.tablet_view import Scene
 
 
 class WebTuner:
@@ -105,6 +31,7 @@ class WebTuner:
 
     def __init__(self):
         self.status, self.status_time = {}, None
+        self.params, self.read_at = {}, -math.inf
         self.sub = rospy.Subscriber(self.LIFT_NS + '/status', String, self.status_cb, queue_size=1)
         self.update_srv = rospy.ServiceProxy(self.LIFT_NS + '/update_speed_zones', UpdateSpeedZones)
 
@@ -121,9 +48,11 @@ class WebTuner:
 
     def lock_reason(self):
         if not self.fresh():
-            return None
+            return '升降反馈超时'
         s = self.status
-        for key in ('enabled', 'busy', 'stop_latched', 'recovering'):
+        if not s.get('connected') or not s.get('feedback_valid') or s.get('error_status') or s.get('error_status2'):
+            return '升降反馈异常'
+        for key in ('enabled', 'drive_enabled', 'busy', 'stop_latched', 'recovering', 'stopping', 'can_reconnect_pending'):
             if s.get(key):
                 return key
         if s.get('upper_escape_phase'):
@@ -147,6 +76,7 @@ class WebTuner:
             'mm_rev': mm_rev,
             'direction': int(rospy.get_param(self.LIFT_NS + '/up_direction', 1)),
             'max_rpm': float(rospy.get_param(self.LIFT_NS + '/max_motor_rpm', 1000.0)),
+            'travel': float(g('travel_mm')),
             'max_speed': float(rospy.get_param(self.LIFT_NS + '/max_speed_mm_s', 37.5)),
             'base_linear': float(rospy.get_param(self.BASE_NS + '/base_linear_speed', 0.15)),
             'base_angular': float(rospy.get_param(self.BASE_NS + '/base_angular_speed', 0.25)),
@@ -154,14 +84,17 @@ class WebTuner:
 
     def api_state(self):
         try:
-            p = self.read_params()
+            if time.monotonic()-self.read_at > 1:
+                self.params, self.read_at = self.read_params(), time.monotonic()
+            p = self.params
         except (rospy.ROSException, KeyError, TypeError, ValueError) as exc:
             return {'error': str(exc)}
         per_mm = p['counts'] / p['mm_rev']
         s = self.status if self.fresh() else {}
-        vel_rpm = s.get('velocity_raw', 0) * 1875.0 / (512.0 * p['counts']) if p['counts'] else 0
+        vel_rpm = s.get('velocity_rpm')
         lock = self.lock_reason()
         return {
+            'travel': p['travel'], 'max_speed': p['max_speed'], 'mm_rev': p['mm_rev'],
             'fast': p['fast'], 'slow': p['slow'],
             'up_mm': round((p['upper'] - p['up_slow']) / per_mm, 1),
             'down_mm': round((p['down_slow'] - p['lower']) / per_mm, 1),
@@ -219,67 +152,243 @@ class WebTuner:
         if not (math.isfinite(linear) and math.isfinite(angular) and
                 0.01 <= linear <= 1.0 and 0.01 <= angular <= 2.0):
             return {'success': False, 'message': '线速度0.01-1.0 m/s,角速度0.01-2.0 rad/s.'}
-        rospy.set_param(self.BASE_NS + '/base_linear_speed', round(linear, 4))
-        rospy.set_param(self.BASE_NS + '/base_angular_speed', round(angular, 4))
-        return {'success': True, 'message': 'saved'}
+        values = dict(base_linear_speed=round(linear, 4), base_angular_speed=round(angular, 4))
+        path = Path(rospkg.RosPack().get_path('all_control_command'))/'config'/'base_speeds.yaml'
+        with tempfile.NamedTemporaryFile(mode='w', dir=str(path.parent), delete=False) as f:
+            yaml.safe_dump(values, f)
+        os.replace(f.name, str(path))
+        for key, val in values.items():
+            rospy.set_param(self.BASE_NS + '/' + key, val)
+        return {'success': True, 'message': '已保存底盘速度'}
+
+
+class Console:
+    def __init__(self, root):
+        self.tuner = WebTuner()
+        self.overlay = Overlay(root/'phm_maps', lambda: dict(rospy.get_published_topics()))
+        self.scene = Scene(self.overlay)
+        self.arm = {key: rospy.ServiceProxy('/outdoor_guard/arm_'+name, SetBool)
+                    for key, name in [('tablet', 'tablet'), ('navigation', 'tablet_navigation')]}
+        self.lift = rospy.ServiceProxy('/lift/tablet', TabletLift)
+        self.pub = rospy.Publisher('/tablet/pulse', String, queue_size=1)
+        self.session = Session(self.halt, self.pulse, ManualPermit(rospy))
+        self.pending = False
+        self.subs = [rospy.Subscriber('/manual/joy_intent', Time, lambda _: self.session.manual(), queue_size=1),
+                     rospy.Subscriber('/cmd_vel_teleop', Twist, lambda _: self.session.manual(), queue_size=1),
+                     rospy.Subscriber('/lift/keyboard_command', Int8,
+                                      lambda m: self.session.manual() if m.data else None, queue_size=1)]
+        threading.Thread(target=self.monitor, daemon=True).start()
+
+    def monitor(self):
+        session = self.session
+        while not rospy.is_shutdown():
+            with session.lock:
+                session.check()
+                op = session.active
+                if op:
+                    status = self.tuner.status
+                    if not self.tuner.fresh() or op['session'] != status.get('session_id'):
+                        session.stop('升降反馈中断或会话改变', True)
+                    elif time.monotonic()-op['start'] > .45:
+                        if op['kind'] in self.arm:
+                            if not self.scene.guard.startswith(op['kind']+' / '):
+                                session.stop('底盘授权结束 · '+self.scene.guard, notify=False)
+                        elif status.get('tablet_operation') != op['op']:
+                            session.stop('升降任务结束 · '+str(status.get('message', '')), notify=False)
+            if self.overlay.lock.acquire(False):
+                try:
+                    self.overlay.check()
+                    self.scene.expire_external()
+                finally:
+                    self.overlay.lock.release()
+            time.sleep(.04)
+
+    def pulse(self, op):
+        self.pub.publish(String(data=json.dumps(dict(op, at=time.monotonic()), allow_nan=False)))
+
+    def halt(self, op):
+        try:
+            if op['kind'] in self.arm:
+                result = self.arm[op['kind']](False)
+            else:
+                result = self.lift(op['session'], op['op'], 'halt', time.monotonic(), 0, 0)
+            if not result.success:
+                self.session.reason = '停车未确认 · '+result.message
+        except rospy.ServiceException as exc:
+            self.session.reason = '停车服务异常，检查实际反馈 · '+str(exc)
+
+    def state(self, lease):
+        view = self.scene.view()
+        view['params'] = self.tuner.api_state()
+        view['lift'] = self.tuner.status if self.tuner.fresh() else {}
+        view.update(self.session.view(lease))
+        view['pending'] = self.pending
+        return view
+
+    def operate(self, action, data):
+        session = self.session
+        with session.lock:
+            session.accept(action, data)
+            if action == 'claim':
+                return dict(lease=session.lease)
+            if action in ('beat', 'release', 'stop'):
+                return dict(message=session.reason, active=bool(session.active))
+            if self.pending:
+                raise ValueError('等待上个操作完成')
+            s = self.tuner.status
+            if not self.tuner.fresh() or not s.get('session_id'):
+                raise ValueError('升降反馈超时')
+            if action not in ('lift', 'base') and data.get('session') != s['session_id']:
+                raise ValueError('CAN 会话已变化，请核对反馈')
+            if s.get('busy') or s.get('home_active') or s.get('recovering') or s.get('tablet_active'):
+                raise ValueError('升降正在动作，请先停稳')
+            if not self.scene.guard.startswith('manual / '):
+                raise ValueError('等待底盘控制权释放 · '+self.scene.guard)
+            if action != 'drive' and s.get('home_interlock', '等待停车反馈'):
+                raise ValueError(s.get('home_interlock') or '等待停车反馈')
+            if action == 'initial':
+                self.scene.pose(data)
+                return dict(message='已发送初始位姿，请核对雷达与地图重合情况')
+            if action in ('drive', 'goal', 'manual', 'position', 'disable', 'up', 'down', 'target'):
+                return self.motion(action, data, s)
+            self.pending = True
+        # No lock around file I/O, launch shutdown or tuning RPC.
+        try:
+            if action in ('lift', 'base'):
+                reply = (self.tuner.api_lift if action == 'lift' else self.tuner.api_base)(data)
+                self.tuner.read_at = -math.inf
+                if not reply['success']:
+                    raise ValueError(reply['message'])
+                return reply
+            return dict(message=self.overlay.execute(action, data))
+        finally:
+            self.pending = False
+
+    def motion(self, action, data, s):
+        kind = {'drive': 'tablet', 'goal': 'navigation'}.get(action, action)
+        op = dict(kind=kind, op=secrets.token_hex(12), session=s['session_id'], start=time.monotonic())
+        if kind == 'tablet':
+            p = self.tuner.params
+            linear, angular = p['base_linear'], p['base_angular']
+            if not (0 < linear <= 1 and 0 < angular <= 2):
+                raise ValueError('底盘速度参数无效')
+            op.update(linear=linear, angular=angular)
+            op['x'], op['w'] = stick(data, linear, angular)
+        if kind in self.arm:
+            result = self.arm[kind](True)
+            if not result.success:
+                raise ValueError(result.message)
+            self.session.begin(op)
+            try:
+                self.pulse(op)
+                if kind == 'navigation':
+                    self.scene.pose(data, op['op'])
+            except Exception:
+                self.session.stop('启动失败')
+                raise
+        else:
+            height, speed = float(data.get('height', 0)), float(data.get('speed', 0))
+            if not all(map(math.isfinite, (height, speed))):
+                raise ValueError('目标高度或速度无效')
+            result = self.lift(s['session_id'], op['op'], kind, time.monotonic(), height, speed)
+            if not result.success:
+                raise ValueError(result.message)
+            if kind in ('up', 'down', 'target'):
+                self.session.begin(op)
+            else:
+                return dict(message='请求已受理，请核对使能和模式反馈')
+        return dict(op=op['op'], message='指令已受理，请以实测反馈为准')
+
+    def shutdown(self):
+        self.session.stop('服务退出', True)
+        with self.overlay.lock:
+            self.overlay.stop()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'LiftParamWeb/1.0'
+    timeout = 4
 
     def log_message(self, fmt, *args):
-        pass  # 浏览器轮询太频繁,不打日志
+        pass
 
-    def _send(self, body, ctype, code=200):
-        self.send_response(code)
-        self.send_header('Content-Type', ctype)
+    def send(self, body, mime='application/json', status=200):
+        if isinstance(body, dict):
+            body = json.dumps(body, allow_nan=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(body)))
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'")
+        self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, obj, code=200):
-        self._send(json.dumps(obj).encode('utf-8'), 'application/json; charset=utf-8', code)
+    def auth(self):
+        if hmac.compare_digest(self.headers.get('Authorization', '').encode(), self.server.key):
+            return True
+        self.send(dict(message='配对密钥不正确'), status=401)
+        return False
 
     def do_GET(self):
-        if self.path == '/':
-            self._send(HTML.encode('utf-8'), 'text/html; charset=utf-8')
-        elif self.path == '/api/state':
-            self._json(self.server.tuner.api_state())
-        else:
-            self._json({'error': 'not found'}, 404)
+        if self.path in self.server.assets:
+            return self.send(*self.server.assets[self.path])
+        if not self.auth():
+            return
+        try:
+            app = self.server.app
+            if self.path == '/api/state':
+                return self.send(app.state(self.headers.get('X-Lease')))
+            for snap in (app.overlay.snapshot, app.scene.previous):
+                if snap and self.path == '/api/map/'+snap.meta['revision']:
+                    return self.send(snap.render(), 'image/png')
+            self.send({}, status=404)
+        except (ValueError, OSError, rospy.ROSException) as exc:
+            self.send(dict(message=str(exc)), status=503)
 
     def do_POST(self):
+        if not self.auth():
+            return
         try:
-            length = int(self.headers.get('Content-Length') or 0)
-            data = json.loads(self.rfile.read(length) or b'{}')
-        except (ValueError, OverflowError):
-            return self._json({'success': False, 'message': 'bad json'}, 400)
-        tuner = self.server.tuner
-        if self.path == '/api/lift':
-            self._json(tuner.api_lift(data))
-        elif self.path == '/api/base':
-            self._json(tuner.api_base(data))
-        else:
-            self._json({'error': 'not found'}, 404)
+            size = int(self.headers.get('Content-Length', '0'))
+            if not self.path.startswith('/api/') or not 0 < size <= 4096:
+                raise ValueError('请求长度或路径异常')
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError('无效请求')
+            result = self.server.app.operate(self.path[5:], data)
+            self.send(dict(result, success=True))
+        except (ValueError, TypeError, KeyError, OverflowError, OSError, rospy.ROSException,
+                rospy.ServiceException) as exc:
+            self.send(dict(success=False, message=str(exc)), status=409)
 
 
 def main():
     rospy.init_node('web_param_server')
-    tuner = WebTuner()
+    home = Path(os.environ.get('ROS_HOME', str(Path.home()/'.ros')))
+    home.mkdir(parents=True, exist_ok=True)
+    key = home/'phm_tablet.key'
+    if not key.exists():
+        with os.fdopen(os.open(str(key), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as f:
+            f.write(secrets.token_hex(12)+'\n')
+    key.chmod(0o600)
+    secret = key.read_text(encoding='ascii').strip()
+    if len(secret) < 16:
+        raise ValueError('Invalid tablet key')
+    web = Path(rospkg.RosPack().get_path('kinco_lift_control'))/'web'
     port = int(rospy.get_param('~port', 8088))
-    bind = rospy.get_param('~bind', '0.0.0.0')
-    httpd = ThreadingHTTPServer((bind, port), Handler)
-    httpd.tuner = tuner
+    httpd = ThreadingHTTPServer((rospy.get_param('~bind', '0.0.0.0'), port), Handler)
+    httpd.key = ('Bearer '+secret).encode()
+    httpd.assets = {url: ((web/name).read_bytes(), mime+'; charset=utf-8')
+                    for url, name, mime in [('/', 'index.html', 'text/html'),
+                                            ('/app.js', 'app.js', 'text/javascript'),
+                                            ('/app.css', 'app.css', 'text/css')]}
+    httpd.app = Console(home)
+    rospy.on_shutdown(httpd.app.shutdown)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    rospy.logwarn('Web param tuner at http://%s:%d (LAN only, no auth).', bind, port)
+    rospy.loginfo('PHM trusted LAN console port %d, pairing key file %s', port, key)
     rospy.on_shutdown(httpd.shutdown)
     rospy.spin()
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except (rospy.ROSInterruptException, KeyboardInterrupt):
-        pass
-    except OSError as exc:
-        raise SystemExit('Web param server failed to bind: %s' % exc)
+    main()

@@ -366,18 +366,10 @@ private:
     const double ang_key = joy->axes[axis_angular_];
     const double acce_x = std::max(0.0, std::min(2.0, joy->axes[axis_scale_lin_] + 1.0));   // 右摇杆倍率0~2
     const double acce_z = std::max(0.0, std::min(2.0, joy->axes[axis_scale_ang_] + 1.0));
-    const int dir = (lin_key > 0) ? 1 : -1;  // 前进/后退, 倒车时转向反向
-
-    double lin_x = 0.0, ang_z = 0.0;
-    if (lin_key > 0) lin_x = vlinear_;
-    else if (lin_key < 0) lin_x = -vlinear_;
-    if (ang_key > 0) ang_z = vangular_;
-    else if (ang_key < 0) ang_z = -vangular_;
-
-    // 固定差速，横向速度始终为零。
-    base_cmd_.linear.x = lin_x * acce_x;
+    // 差速底盘：左杆两轴独立，纯横推原地转向，倒车不反转角速度。
+    base_cmd_.linear.x = vlinear_ * lin_key * acce_x;
     base_cmd_.linear.y = 0.0;
-    base_cmd_.angular.z = dir * ang_z * acce_z;
+    base_cmd_.angular.z = vangular_ * ang_key * acce_z;
     // 底盘未武装或正在回位时不出指令
     base_active_ = armed_ && !home_requested_ && ((std::fabs(base_cmd_.linear.x) > 1e-6) ||
                               (std::fabs(base_cmd_.linear.y) > 1e-6) ||

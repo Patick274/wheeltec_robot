@@ -15,5 +15,13 @@
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>dynamic_reconfigure</depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>actionlib_msgs</exec_depend>
+  <exec_depend>move_base_msgs</exec_depend>
+  <exec_depend>python3-rospkg</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-pil</exec_depend>
+  <exec_depend>roslaunch</exec_depend>
   <export/>
 </package>

@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'kinco_lift_control/src'))
 import outdoor_guard
 from test_outdoor_guard import lift_status, odometry
 
@@ -15,7 +16,7 @@ def twist(x=0.):
 
 
 def stamp(t):
-    return NS(to_sec=lambda: t)
+    return NS(to_sec=lambda: t, to_nsec=lambda: round(t*1e9))
 
 
 class CallbackTests(unittest.TestCase):
@@ -34,6 +35,9 @@ class CallbackTests(unittest.TestCase):
                    'geometry_msgs.msg':NS(Twist=twist,PoseWithCovarianceStamped=object), 'actionlib_msgs.msg':Mock(),
                    'std_srvs.srv':NS(SetBool=object,SetBoolResponse=lambda ok, reason:ok)}
         modules['actionlib_msgs.msg'].GoalStatus = NS(ACTIVE=1,PREEMPTING=6,RECALLING=7,PENDING=0)
+        permit_clock = patch('kinco_lift.keyboard_permit.time', NS(monotonic=lambda:self.t))
+        permit_clock.start()
+        self.addCleanup(permit_clock.stop)
         clock = patch.object(outdoor_guard, 'time', NS(monotonic=lambda:self.t))
         clock.start()
         self.addCleanup(clock.stop)
@@ -67,6 +71,67 @@ class CallbackTests(unittest.TestCase):
         self.sub['/cmd_vel_planned'](twist(.1))
         self.sub['/cmd_vel_nav'](twist(.2))
         self.assertEqual(self.out.call_count,2)
+
+    def switch_to_tablet(self, mode):
+        self.srv['~arm_navigation'](NS(data=False))
+        self.t += .55
+        self.sub['/odom'](odometry(self.t))
+        self.sub['/lift/status'](NS(data=lift_status()))
+        self.scan()
+        self.status([])
+        self.t += .01
+        self.assertFalse(self.srv[mode](NS(data=True)))
+        self.sub['/manual/keyboard_permit'](NS(data=stamp(self.t)))
+        self.assertTrue(self.srv[mode](NS(data=True)))
+        self.t += .01
+        self.cancel.reset_mock()
+        self.out.reset_mock()
+
+    def pulse(self, kind, op='abc', age=0):
+        import json
+        self.sub['/tablet/pulse'](NS(data=json.dumps(
+            dict(kind=kind, op=op, at=self.t-age, x=0, w=-1))))
+
+    def test_neutral_gamepad_revokes_tablet_with_no_joy_intent(self):
+        self.switch_to_tablet('~arm_tablet')
+        self.pulse('tablet')
+        self.sub['/manual/keyboard_permit'](NS(data=stamp(0)))
+        self.t += .01
+        self.scan()
+        self.assertEqual(self.out.call_args.args[0].angular.z, 0.)
+        self.assertFalse(self.srv['~arm_tablet'](NS(data=True)))
+
+    def test_tablet_does_not_inherit_hx_or_stale_and_cannot_resume(self):
+        self.switch_to_tablet('~arm_tablet')
+        self.sub['/cmd_vel_nav'](twist(.1))
+        self.pulse('tablet', age=.4)
+        self.out.assert_not_called()
+        self.pulse('tablet')
+        self.assertEqual(self.out.call_args.args[0].angular.z, -.25)
+        self.t += .02
+        self.pulse('tablet', 'other')
+        self.assertEqual(self.out.call_count, 1)
+        self.sub['/manual/joy_intent'](NS())
+        self.assertEqual(self.out.call_args.args[0].angular.z, 0)
+        self.pulse('tablet')
+        self.assertEqual(self.out.call_count, 2)
+
+    def test_tablet_navigation_requires_fresh_heartbeat_even_with_planner(self):
+        self.switch_to_tablet('~arm_tablet_navigation')
+        self.pulse('navigation')
+        goal = NS(status=1, goal_id=NS(id='tablet-abc', stamp=stamp(self.t)))
+        self.t += .1
+        self.scan()
+        self.status([goal])
+        self.sub['/cmd_vel_planned'](twist(.1))
+        self.assertEqual(self.out.call_args.args[0].linear.x, .1)
+        self.sub['/manual/keyboard_permit'](NS(data=stamp(self.t)))
+        self.t += .10
+        self.sub['/manual/keyboard_permit'](NS(data=stamp(self.t)))
+        self.t += .11
+        self.sub['/cmd_vel_planned'](twist(.1))
+        self.cancel.assert_called_once()
+        self.assertEqual(self.out.call_args.args[0].linear.x, 0.)
 
     def test_takeover_emits_zero_cancel_and_blocks_both(self):
         self.sub['/cmd_vel_teleop'](twist())

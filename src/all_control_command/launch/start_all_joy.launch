@@ -1,4 +1,5 @@
 <launch>
+  <arg name="web" default="true"/>
   <arg name="lift_config" default="$(find kinco_lift_control)/config/lift.yaml"/>
   <!-- ============================================================
     手柄版一键总启动: 底盘 + 升降柱CAN节点 + 手柄遥控(不带键盘)
@@ -38,7 +39,13 @@
        joycontrol -> /cmd_vel_teleop(twist_mux高优先级) + /lift/keyboard_command心跳 -->
   <include file="$(find wheeltec_joy)/launch/joy_control.launch"/>
 
-  <!-- 4. Web调参(不改速度指令, 与手柄无冲突) -->
-  <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"/>
+  <!-- 平板与候补键盘共用速度设置，平板走独立授权。 -->
+  <rosparam command="load" file="$(find all_control_command)/config/base_speeds.yaml" ns="combined_keyboard"/>
+  <!-- 仅自动开放配对入口，网页重启不恢复任何控制权或任务。 -->
+  <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"
+        if="$(arg web)" respawn="true" respawn_delay="5">
+    <param name="bind" value="0.0.0.0"/>
+    <param name="port" type="int" value="8088"/>
+  </node>
 
 </launch>

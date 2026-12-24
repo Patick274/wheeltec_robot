@@ -18,7 +18,7 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 
 **遥控器与键盘的交接**
 
-- 普通图形会话的 `start_all.launch` 同时加载手柄节点和候补键盘。受监督收回的 `keyboard:=false` 同时关闭这两个入口。无界面自启 `start_all_joy.launch` 仍不弹窗口，已有该整栈时如需候补键盘，只在同一 master 的图形终端加 `roslaunch all_control_command keyboard_standby.launch`。自检只检查 CAN、底盘串口、构建和 ROS 进程冲突。接收器可热插拔，无手柄不自动授予服务器控制权。
+- 普通图形会话的 `start_all.launch` 同时加载手柄节点和候补键盘。受监督收回的 `keyboard:=false` 默认关闭手柄、候补键盘及平板入口。无界面自启 `start_all_joy.launch` 仍不弹窗口，已有该整栈时如需候补键盘，只在同一 master 的图形终端加 `roslaunch all_control_command keyboard_standby.launch`。自检只检查 CAN、底盘串口、构建和 ROS 进程冲突。接收器可热插拔，无手柄不自动授予服务器控制权。
 - 观察 `/joy` 与 `/manual/keyboard_permit`。手柄回中、按键全松也占用控制权，异常帧同样阻止键盘接管。许可时间戳为零时锁定键盘，非零且新鲜才允许。手柄节点定时器停止续发超过 0.15 s 后，键盘也锁定。键盘锁定时 ESC、k 都不能当手柄停止键使用，q 只退出键盘。
 - 手柄数据断流超过 0.5 s 且回中补发结束后，才发放键盘许可。被锁时的按键不排队，松开至少 0.5 s 后重新按键。手柄回来立即撤销许可，键盘原有动作发一次停止并清空。交接等待 0.2 s 后手柄须回中再操作。上述均为软件计时，不代表机械停稳。
 - 两端需同步更新。旧版键盘和直接向共享话题发送的第三方程序不遵守这套许可。只启动键盘而缺少新版 joy_control 时不会取得许可。单独键盘与合并键盘不要同时启动。该规则只处理手柄和键盘之间的归属。
@@ -26,6 +26,7 @@ bash src/all_control_command/scripts/jetson_offline_check.sh --build
 | 来源 | 路径 | 重点检查 |
 |---|---|---|
 | 手柄或键盘 | `/cmd_vel_teleop` → twist_mux | 高优先级，显式零速也接管。键盘空闲后不再连续发底盘零速 |
+| 平板摇杆 | `/tablet/pulse` → outdoor_guard → `/cmd_vel_nav_checked` | 手柄持续断流且候补许可有效后可显式接管，松手停车 |
 | 导航 | `/cmd_vel_planned` → outdoor_guard → `/cmd_vel_nav_checked` → twist_mux | 授权后才接受新目标 |
 | HX 上位机 | `/cmd_vel_nav` → outdoor_guard → `/cmd_vel_nav_checked` → twist_mux | 与导航互斥，旧客户端若提示松手后自动恢复，以实际守卫状态为准 |
 | 输出 | twist_mux → `/cmd_vel` → 底盘 | 用 `rostopic info /cmd_vel` 核对唯一发布者。其他直接发布者会绕过仲裁 |
@@ -151,3 +152,24 @@ quick_home.launch现为无参数一键入口，自动停车、等待新反馈停
 排查LB与USB重连时，可在机器人已运行的环境中只读采集。执行 python3 src/turn_on_wheeltec_robot/scripts/field_check.py record --seconds 60 --kernel 。
 
 同一目录输出trial.bag、kernel.jsonl和kernel.stderr。内核日志权限不足时见stderr，录包继续。LB产生service_begin keyboard_stop、service_begin lift_disable和返回的service_s耗时。将其与/joy停更和内核USB disconnect/reconnect时间对齐，才能判断先后。服务阻塞可以影响控制回调，USB断开需要主机侧证据。不要仅凭震动或dev_ff为空认定原因。
+
+## 5. 平板局域网控制台
+
+### 部署和配对
+
+机器人、平板接入同一可信局域网，关闭该网络的客户端隔离。8088 使用 HTTP，密钥和数据未经传输加密，勿转发到公网。网页无需安装 ROS、RViz 或联网获取资源。不要在多个终端重复启动底盘、CAN 主站或雷达。
+
+1. 将本次全部源码同步到 Jetson 的同一个 catkin 工作区。需要 ROS Noetic 的 tf2_ros、move_base_msgs、actionlib_msgs、sensor_msgs、导航与建图依赖，以及 Python 3 的 PIL、rospkg、yaml。
+2. 在工作区根目录先执行 `bash src/all_control_command/scripts/jetson_offline_check.sh --build`。隔离检查通过后，在现场具备停机维护条件时，用 `catkin_make -j2` 构建实际工作区，重新加载 `source devel/setup.bash`。新服务 TabletLift 需要生成代码。不要只复制前端或单个脚本。
+3. 部署后由现有用户服务 `wheeltec-joy-robot.service` 调用 `start_joy_robot.sh`，显式传入 `web:=true`。网页异常退出后，roslaunch 在 5 秒后重试，进程重启不恢复控制权。start_all_joy.launch 和常规 start_all.launch 默认包含网页。指定 `web:=false` 可关闭网页。start_all.launch 的 `keyboard:=false` 受监督收回模式默认也关闭网页。
+4. 用运行 ROS 的账号执行 `hostname -I` 和 `cat ~/.ros/phm_tablet.key`。若设置 ROS_HOME，密钥与地图均在该目录。平板打开 `http://机器人局域网IP:8088/`，点「连接设备」填入密钥，再点「接管控制」。刷新页面需重新配对。密钥不放在网址中。更换密钥应在维护停机期间操作。
+5. 初次验收先隔离执行机构，验证实际控制权、断连、急停、限位、停止反馈，再在净空区域由现场人员监护低速检查方向。界面的停止仅请求停止该页面的动作，不能替代物理急停，也不关闭其他操作者的控制源。
+
+### 操作顺序
+
+- 只走行时先开启雷达。在左下角按住摇杆中心向上或向下拖动以走行，纯左右拖动原地旋转，斜推转弯。回中输出零速，松手结束走行。切换任务前先停稳并关闭单独启动的雷达。手柄左杆前后轴与角速度轴分别按幅度映射，左推为正角速度，右推为负，倒车时角速度符号不变。右杆仍为 0–2 倍倍率。
+- 建图时从待机点「开始建图」，同时启动双雷达和 gmapping。浏览器显示与 RViz 共用的 /map、TF、/scan 和 /move_base/GlobalPlanner/plan，未传输 RViz 桌面。支持平移、缩放与全览。等待地图出现再低速走行，停稳后点「结束并保存」。地图存为 `~/.ros/phm_maps/名称/map.yaml` 与 map.pgm。重名拒绝覆盖。若终端已有 /map，网页可保存副本，外部进程由原终端结束。
+- 导航时选择已保存的地图与 TEB 或 DWA。先点「设初始位姿」，在已知空白区域从车体所在点向车头方向拖动并确认。核对激光与墙体重合后再选「设目标点」，拖出目标朝向并确认发送。每个目标单独授权，取消后不自动恢复。地图空白像素不能证明车身净空。取消导航只停止任务，结束导航才退出本页启动的导航节点。
+- 升降时先停稳底盘。点「使能」选择手动或定位，系统核验下限位或本会话已确认参考。手动按住升降，定位填入伸出量 mm 或顶部总高 m 及速度 mm/s，确认后执行。顶部总高按配置的初始顶部高度换算，使用前核实标定值。软件端点余量、运动超时和速度上限仍生效。切换模式需停稳并确认可靠支撑后单独失能，网页不自动失能、不重锚、不清故障。
+- 调参时停稳。底盘速度与候补键盘共用 base_speeds.yaml，平板仍受 0.15 m/s、0.25 rad/s 的室外上限约束，手柄独立。升降需先失能，巡航与接近速度单位为 rpm，上下减速点填距对应端点的剩余毫米数，服务端校验并写回 lift.yaml。
+- 同时只有一个网页可接管。手柄有信号时，即使摇杆回中、未按 RB，平板也只读，键盘待命。手柄断流超过 0.5 秒、回中补发结束且手柄仲裁节点持续发出有效许可后，才能点击「接管控制」。许可本身超过 0.15 秒未刷新时平板锁定。手柄重连、有效的本机人工指令或仲裁中断均撤销平板权限。平板行驶和导航与 HX 互斥。网页隐藏、失焦或断流后，应检查实际速度与升降忙状态，必要时使用现场急停。底盘守卫检查 0.30 s 心跳，升降节点独立检查 0.35 s 心跳，超时请求停车并保持使能。软件检查周期不等于机械停车时间。

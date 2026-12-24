@@ -1,5 +1,6 @@
 <launch>
   <arg name="keyboard" default="true"/>
+  <arg name="web" default="$(arg keyboard)"/>
   <arg name="lift_config" default="$(find kinco_lift_control)/config/lift.yaml"/>
   <!-- ============================================================
     一键总启动: 底盘 + 升降柱CAN节点 + 手柄优先、键盘候补
@@ -14,7 +15,7 @@
                   (升降: 先按c确认坐标, 再按空格使能, 方向键升降)
 
     注意:
-    1. 合并键盘独占xterm终端。受监督收回时keyboard:=false，同时关闭两个人工入口，
+    1. 合并键盘独占xterm终端。受监督收回时keyboard:=false，默认关闭手柄、键盘和平板入口，
        保持底盘和lift节点运行,不用关闭整个launch再另开CAN主站。
     2. 运行前确保 can0 已UP. 若未UP先执行一次:
          sudo ip link set can0 type can bitrate 500000 restart-ms 0
@@ -43,6 +44,11 @@
     <include file="$(find wheeltec_joy)/launch/joy_control.launch"/>
     <include file="$(find all_control_command)/launch/keyboard_standby.launch"/>
   </group>
-  <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"/>
+  <!-- 仅自动开放配对入口，网页重启不恢复任何控制权或任务。 -->
+  <node pkg="kinco_lift_control" type="web_param_server.py" name="web_param_server"
+        if="$(arg web)" respawn="true" respawn_delay="5">
+    <param name="bind" value="0.0.0.0"/>
+    <param name="port" type="int" value="8088"/>
+  </node>
 
 </launch>

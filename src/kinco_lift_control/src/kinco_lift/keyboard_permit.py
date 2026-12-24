@@ -1,24 +1,24 @@
-"""手柄节点 20 Hz 续发键盘许可。ROS 回调只更新时间，终端线程负责清除旧动作。"""
+"""手柄节点 20 Hz 续发候补许可。键盘与平板只在同一段连续有效期内操作。"""
 import threading
 import time
 
 
-class KeyboardPermit:
+class ManualPermit:
     TTL = 0.15
 
-    def __init__(self, ros, reset):
+    def __init__(self, ros):
         from std_msgs.msg import Time
-        self.ros, self.reset = ros, reset
+        self.ros = ros
         self.lock = threading.Lock()
-        self.deadline = self.last_key = -float('inf')
+        self.deadline = self.received = -float('inf')
         self.stamp = 0
         self.generation = 0
-        self.owner = None
         self.sub = ros.Subscriber('/manual/keyboard_permit', Time, self.receive, queue_size=1)
 
     def receive(self, msg):
         with self.lock:
             now = time.monotonic()
+            self.received = now
             stamp = msg.data.to_nsec()
             age = (self.ros.Time.now().to_nsec() - stamp) / 1e9
             if not stamp or stamp <= self.stamp or not 0 <= age < self.TTL:
@@ -29,6 +29,23 @@ class KeyboardPermit:
                 self.generation += 1
             self.stamp = stamp
             self.deadline = now + self.TTL - age
+
+    def snapshot(self):
+        """A changed generation revokes old commands even after a short outage."""
+        with self.lock:
+            now = time.monotonic()
+            if now < self.deadline:
+                return self.generation, ''
+            if now - self.received < self.TTL:
+                return None, '手柄优先 · 平板只读'
+            return None, '手柄仲裁信号超时 · 平板只读'
+
+
+class KeyboardPermit(ManualPermit):
+    def __init__(self, ros, reset):
+        super().__init__(ros)
+        self.reset, self.owner = reset, None
+        self.last_key = -float('inf')
 
     def allowed(self, key=False):
         with self.lock:

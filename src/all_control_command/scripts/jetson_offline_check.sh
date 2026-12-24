@@ -23,8 +23,13 @@ if [[ "${1:-}" == "--build" ]]; then
   cd "$build"
   catkin_make -j2
   catkin_make install -j2
-  for exe in lsm10_v2/lsm10_v2_double turn_on_wheeltec_robot/wheeltec_robot_node turn_on_wheeltec_robot/outdoor_guard.py turn_on_wheeltec_robot/field_check.py wheeltec_joy/joycontrol usb_cam/fisheye_cam.py kinco_lift_control/lift_node.py; do
+  for exe in lsm10_v2/lsm10_v2_double turn_on_wheeltec_robot/wheeltec_robot_node turn_on_wheeltec_robot/outdoor_guard.py turn_on_wheeltec_robot/field_check.py wheeltec_joy/joycontrol usb_cam/fisheye_cam.py kinco_lift_control/lift_node.py kinco_lift_control/web_param_server.py; do
     test -x "install/lib/$exe" || { echo "missing executable: $exe" >&2; exit 1; }
   done
+  for asset in web/index.html web/app.js web/app.css srv/TabletLift.srv; do
+    test -s "install/share/kinco_lift_control/$asset" || { echo "missing: $asset" >&2; exit 1; }
+  done
+  source install/setup.bash
+  python3 -c 'from kinco_lift_control.srv import TabletLift; from kinco_lift.tablet_view import Scene'
 fi
 echo "Offline checks completed. No hardware acceptance."
